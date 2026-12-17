@@ -794,16 +794,23 @@ impl Application {
     /// HTTP/3). The rules `with_cors` follows hold per policy:
     /// `Access-Control-Allow-Credentials` is never sent with an
     /// `Access-Control-Allow-Origin` of `*`, and a handler that sets its own
-    /// `Access-Control-Allow-Origin` keeps it. What `with_cors` leaves
-    /// undecorated stays undecorated under any policy: a request refused before
-    /// it reaches the application's pipeline — a malformed authority, or HTTP/3
-    /// early data told to wait.
+    /// `Access-Control-Allow-Origin` keeps it.
     ///
-    /// PLACEHOLDER (to be revised with the `armature-h1` 0.7.3 `reject` hook):
-    /// on the `h1-backend` transport, which is the default, two answers that
-    /// `armature-h1` gives itself currently carry no CORS headers under any
-    /// policy, `with_cors` included — the `413` for a declared body length over
-    /// the cap, and the `503` when a handler overruns `handler_timeout`.
+    /// That includes the answers the default `h1-backend` transport
+    /// (`armature-h1`) gives on its own once it has parsed the request head:
+    /// a framing rejection (`400`; `413` for a declared `Content-Length` over
+    /// the body cap; `501` for a transfer coding it cannot decode), the `408`
+    /// for a request body still incomplete at its body deadline, and the `503`
+    /// for a handler past [`PipelineConfig::request_timeout`]. Each carries the
+    /// policy of its path, resolved on the canonical path as for a dispatched
+    /// response, and the framework's JSON error envelope. What is refused
+    /// before there is a parsed head to resolve a path from stays bare under
+    /// any policy, `with_cors` included: on HTTP/1.1 a request line or header
+    /// section that does not parse (`400`), a target or head too large (`414`,
+    /// `431`), an unsupported version (`505`) or a head not received in time
+    /// (`408`); with the `armature-h1` `hyper-backend`, the framing faults
+    /// hyper refuses during head parsing; a malformed authority; and HTTP/3
+    /// early data told to wait.
     ///
     /// An empty `prefixes` adds nothing.
     ///
@@ -3756,6 +3763,68 @@ pub(crate) async fn dispatch_via_h1(
         &method,
         path,
     )
+}
+
+/// The answer to a request `armature-h1` refuses itself, shaped by the
+/// application: the transport's `status` with this framework's error envelope
+/// and the CORS policy of the request's path.
+///
+/// `armature-h1` answers some requests without calling the service — a
+/// framing rejection (`400`, `413` for a declared `Content-Length` over the
+/// cap, `501` for a transfer coding it cannot decode), the `408` for a body
+/// still incomplete at its `body_timeout`, and the `503` for a handler past
+/// `handler_timeout` — and offers each to
+/// [`H1Service::reject`](armature_h1::H1Service::reject) first. Bare, they
+/// carry no `Access-Control-Allow-Origin`, and a browser reports a refused
+/// cross-origin request as a network error the page cannot tell from an
+/// outage. So each gets what [`dispatch_via_h1`] would have given the same
+/// request: the envelope [`Error::to_client_response`] renders, through
+/// [`to_h1_response`](crate::h1_backend::bridge::to_h1_response) with the
+/// policy [`ServeState::cors_for`] resolves for the request's canonical path
+/// — or for the path as sent when it has no canonical spelling, as for the
+/// `400` [`admit`] answers then. The request's `Origin` is not consulted,
+/// exactly as on a dispatched response.
+///
+/// The transport keeps the status, the `Connection: close` and the framing
+/// whatever this returns; see `armature-h1`'s documentation of `reject`.
+/// The hook is synchronous and sees only the head, so neither middleware nor
+/// exception filters run, as they do not for the other answers given before
+/// dispatch.
+#[cfg(feature = "h1-backend")]
+pub(crate) fn reject_via_h1(
+    head: &armature_h1::Head,
+    status: u16,
+    state: &ServeState,
+) -> armature_h1::Response {
+    use crate::h1_backend::bridge::to_h1_response;
+
+    let raw = head.path();
+    let path = crate::routing::canonicalize_path(raw).unwrap_or(std::borrow::Cow::Borrowed(raw));
+    let response = match status {
+        413 => payload_too_large_response(),
+        408 => body_timeout_response(),
+        503 => Error::ServiceUnavailable("the request was not handled in time".to_string())
+            .to_client_response(),
+        501 => Error::NotImplemented("the request's transfer coding is not supported".to_string())
+            .to_client_response(),
+        400 => {
+            Error::BadRequest("the request's framing is invalid".to_string()).to_client_response()
+        }
+        // Every status `armature-h1` offers today is named above; one it adds
+        // later still gets an envelope of the same shape rather than a bare
+        // answer.
+        other => {
+            let reason = crate::status::HttpStatus::from_code(other)
+                .map_or("Request Rejected", |s| s.reason());
+            let body = serde_json::json!({ "error": reason, "status": other });
+            HttpResponse::new(other)
+                .with_json(&body)
+                .unwrap_or_else(|_| HttpResponse::new(other))
+        }
+    };
+    let method = head.method.clone();
+    debug!(method = %method, path = %path, status, "armature-h1 refused the request");
+    to_h1_response(response, state.cors_for(&path), &method, &path)
 }
 
 /// Serve one HTTP/3 request through the same pipeline as every TCP transport.

@@ -25,7 +25,7 @@
 //! therefore `Send`, so one is cloned per worker and the per-request path is
 //! unchanged.
 
-use crate::application::{ServeState, dispatch_via_h1};
+use crate::application::{ServeState, dispatch_via_h1, reject_via_h1};
 use crate::h1_backend::h2_fallback::HyperH2;
 use crate::http2::H2ConnectionServer;
 use crate::logging::{error, info};
@@ -76,6 +76,45 @@ struct ShutdownOnDrop(ServerHandle);
 impl Drop for ShutdownOnDrop {
     fn drop(&mut self) {
         self.0.shutdown();
+    }
+}
+
+/// The application, as one worker's `armature-h1` service.
+///
+/// A struct rather than the closure it used to be, because a closure can only
+/// supply [`H1Service::call`](armature_h1::H1Service::call): the blanket impl
+/// for `Fn(Request) -> Future` leaves
+/// [`reject`](armature_h1::H1Service::reject) at its default, and the answers
+/// the transport gives itself (a declared body over the cap, a handler past
+/// its deadline) then go out bare — no error envelope and, worse, no CORS
+/// headers, so a browser reports them as network errors. `reject` here gives
+/// them both, from the same [`ServeState`] a dispatched request is served
+/// with; see [`reject_via_h1`].
+///
+/// Generic over the dispatch function only so that `call` returns its future
+/// unboxed: the future of the `async fn` [`dispatch_via_h1`] has no name to
+/// write as `Future` here, and boxing it would add an allocation to every
+/// request. `F` is always that function, inferred where the service is built
+/// in [`serve_bound_until`].
+struct ArmatureH1<F> {
+    state: ServeState,
+    dispatch: F,
+}
+
+impl<F, Fut> armature_h1::H1Service for ArmatureH1<F>
+where
+    F: Fn(armature_h1::Request, ServeState) -> Fut,
+    Fut: Future<Output = armature_h1::Response>,
+{
+    type Future = Fut;
+
+    #[inline]
+    fn call(&self, req: armature_h1::Request) -> Fut {
+        (self.dispatch)(req, self.state.clone())
+    }
+
+    fn reject(&self, head: &armature_h1::Head, status: u16) -> Option<armature_h1::Response> {
+        Some(reject_via_h1(head, status, &self.state))
     }
 }
 
@@ -292,19 +331,16 @@ pub(crate) async fn serve_bound_until(
         Some(h2) => server.serve_with_fallback(
             {
                 let state = state.clone();
-                move || {
-                    let state = state.clone();
-                    move |req| dispatch_via_h1(req, state.clone())
+                move || ArmatureH1 {
+                    state: state.clone(),
+                    dispatch: dispatch_via_h1,
                 }
             },
             move || HyperH2::new(state.clone(), h2.clone()),
         ),
-        None => server.serve({
-            let state = state.clone();
-            move || {
-                let state = state.clone();
-                move |req| dispatch_via_h1(req, state.clone())
-            }
+        None => server.serve(move || ArmatureH1 {
+            state: state.clone(),
+            dispatch: dispatch_via_h1,
         }),
     })
     .map_err(|e| {

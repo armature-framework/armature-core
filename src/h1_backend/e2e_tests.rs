@@ -2020,3 +2020,116 @@ async fn path_scoped_cors_reaches_every_h1_response() {
         1
     );
 }
+
+/// Every value of the field `name` in a raw response's head.
+fn header_values(response: &str, name: &str) -> Vec<String> {
+    let head = response.split("\r\n\r\n").next().unwrap_or(response);
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_string())
+        .collect()
+}
+
+/// The answers `armature-h1` gives itself — a declared body over the cap
+/// (`413`), a transfer coding it cannot decode (`501`), a handler past
+/// `request_timeout` (`503`) — reach the application's `reject` hook, which
+/// gives them the framework's error envelope and the CORS policy of the path
+/// they answer, resolved exactly as for a dispatched response: the scoped
+/// policy under its prefix (on the canonical path), the global one elsewhere.
+/// Without CORS a browser reports each of them as a network error.
+#[tokio::test]
+async fn transport_rejections_carry_the_path_scoped_cors_policy() {
+    const APP: &str = "https://app.example";
+    let mut router = Router::new();
+    router.add_route(Route::new(HttpMethod::POST, "/oauth/token", echo));
+    router.add_route(Route::new(HttpMethod::POST, "/graphql", echo));
+    router.add_route(Route::new(HttpMethod::GET, "/graphql", echo));
+    router.add_route(Route::new(HttpMethod::GET, "/oauth/slow", never_answers));
+    router.add_route(Route::new(HttpMethod::GET, "/slow", never_answers));
+    let state = crate::Application::new(crate::Container::new(), router)
+        .with_cors(crate::CorsConfig::new(APP).with_credentials())
+        .with_cors_for_paths(["/oauth"], crate::CorsConfig::new("*"))
+        .with_max_body_size(16)
+        .serve_state();
+    let pipeline = PipelineConfig {
+        request_timeout: Some(Duration::from_millis(200)),
+        ..PipelineConfig::default()
+    };
+
+    let requests: Vec<&'static [u8]> = vec![
+        // 0: declared over the cap, under the scope.
+        b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nOrigin: https://other.example\r\n\
+          Content-Length: 100\r\n\r\n",
+        // 1: the same, spelled non-canonically: resolved on the canonical path.
+        b"POST //oauth//token HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
+        // 2: declared over the cap, outside the scope, from a disallowed origin.
+        b"POST /graphql HTTP/1.1\r\nHost: a\r\nOrigin: https://evil.example\r\n\
+          Content-Length: 100\r\n\r\n",
+        // 3: a handler past the deadline, under the scope, no Origin at all.
+        b"GET /oauth/slow HTTP/1.1\r\nHost: a\r\n\r\n",
+        // 4: the same outside the scope.
+        b"GET /slow HTTP/1.1\r\nHost: a\r\n\r\n",
+        // 5: a transfer coding the transport cannot decode, under the scope.
+        b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+        // 6: a dispatched response to the disallowed origin, for comparison.
+        b"GET /graphql HTTP/1.1\r\nHost: a\r\nOrigin: https://evil.example\r\n\
+          Connection: close\r\n\r\n",
+    ];
+    let responses = with_server_config(state, &pipeline, |addr| async move {
+        let mut out = Vec::new();
+        for request in requests {
+            out.push(roundtrip(addr, request).await);
+        }
+        out
+    })
+    .await;
+
+    let expect = |i: usize, status: &str, origin: &str, credentials: bool| {
+        let response = &responses[i];
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "#{i}: {response:?}"
+        );
+        assert_eq!(
+            header_values(response, "access-control-allow-origin"),
+            vec![origin.to_string()],
+            "#{i}: {response:?}"
+        );
+        assert_eq!(
+            header_count(response, "access-control-allow-credentials"),
+            usize::from(credentials),
+            "#{i}: {response:?}"
+        );
+    };
+    expect(0, "413", "*", false);
+    expect(1, "413", "*", false);
+    expect(2, "413", APP, true);
+    expect(3, "503", "*", false);
+    expect(4, "503", APP, true);
+    expect(5, "501", "*", false);
+    expect(6, "200", APP, true);
+
+    // The framework's error envelope, not a bare status line.
+    for (i, response) in responses[..6].iter().enumerate() {
+        assert!(
+            header_values(response, "content-type")
+                .iter()
+                .any(|v| v.starts_with("application/json")),
+            "#{i}: {response:?}"
+        );
+        let status = &response[9..12];
+        assert!(
+            response.contains(&format!("\"status\":{status}")),
+            "#{i}: the envelope names its status: {response:?}"
+        );
+    }
+
+    // A disallowed origin is answered on a rejection exactly as on a
+    // dispatched response: the configured origin, never the caller's echoed.
+    assert_eq!(
+        header_values(&responses[2], "access-control-allow-origin"),
+        header_values(&responses[6], "access-control-allow-origin"),
+    );
+    assert!(!responses[2].contains("evil.example"), "{:?}", responses[2]);
+}
