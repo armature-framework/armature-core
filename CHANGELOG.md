@@ -10,6 +10,10 @@ Changes at or before `0.6.0` are recorded in the workspace
 
 ## [Unreleased]
 
+### Added
+
+- `Application::with_cors_for_paths(prefixes, config)`: a CORS policy for the paths under the given prefixes, in place of the `with_cors` one there. An app can now serve a credentialed front end (`with_cors(CorsConfig::new("https://app.example").with_credentials())`) beside public endpoints any origin may call, such as OAuth token and registration endpoints and `/.well-known/` metadata (`with_cors_for_paths(["/oauth", "/.well-known"], CorsConfig::new("*"))`). A prefix covers its own path and everything below it on a `/` boundary (`/oauth` covers `/oauth/token`, not `/oauthx`), matched against the canonical request path without its query; the longest covering prefix wins, and paths no scope covers keep the `with_cors` policy, or no CORS when there is none. The chosen policy applies everywhere `with_cors` does: the preflight answer, routed, error and early-rejection responses and the fail-closed 500, on HTTP/1.1, HTTP/2 and HTTP/3. A prefix that does not start with `/`, carries a query or fragment, is refused by `routing::canonicalize_path` (a dot segment, an encoded separator), or is the root `/` panics at the call; any other prefix is canonicalized the way request paths are, and a trailing `/` on it is ignored.
+
 ## [0.14.1] - 2026-12-07
 
 ### Changed
