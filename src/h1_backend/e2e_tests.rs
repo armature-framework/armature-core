@@ -1939,3 +1939,84 @@ async fn global_middleware_reaches_the_wire_on_both_adapters() {
         assert_eq!(header_count(&response, "x-tagged"), 1, "{response:?}");
     }
 }
+
+/// Path-scoped CORS (`Application::with_cors_for_paths`) over the
+/// `armature-h1` transport: the preflight, a routed response, a handler error,
+/// a streamed over-cap body and the fail-closed 500 each carry the policy of
+/// the path they answer, and the global policy holds outside the scope.
+#[tokio::test]
+async fn path_scoped_cors_reaches_every_h1_response() {
+    async fn fail(_req: HttpRequest) -> Result<HttpResponse, Error> {
+        Err(Error::BadRequest("nope".to_string()))
+    }
+    async fn unemittable(_req: HttpRequest) -> Result<HttpResponse, Error> {
+        let mut response = HttpResponse::ok();
+        response
+            .headers
+            .insert("X Bad".to_string(), "fine".to_string());
+        Ok(response)
+    }
+    let mut router = Router::new();
+    router.add_route(Route::new(HttpMethod::GET, "/oauth/echo", echo));
+    router.add_route(Route::new(HttpMethod::POST, "/oauth/echo", echo));
+    router.add_route(Route::new(HttpMethod::GET, "/oauth/fail", fail));
+    router.add_route(Route::new(HttpMethod::GET, "/oauth/bad", unemittable));
+    router.add_route(Route::new(HttpMethod::GET, "/echo", echo));
+    let state = crate::Application::new(crate::Container::new(), router)
+        .with_cors(crate::CorsConfig::new("https://app.example").with_credentials())
+        .with_cors_for_paths(["/oauth"], crate::CorsConfig::new("*"))
+        .with_max_body_size(16)
+        .serve_state();
+
+    let responses = with_server(state, |addr| async move {
+        let mut out = Vec::new();
+        for request in [
+            &b"OPTIONS /oauth/echo HTTP/1.1\r\nHost: a\r\nOrigin: https://x.example\r\n\
+               Access-Control-Request-Method: POST\r\nConnection: close\r\n\r\n"[..],
+            b"GET /oauth/echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            b"GET /oauth/fail HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            b"GET /oauth/bad HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            b"POST /oauth/echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\
+              Connection: close\r\n\r\n20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n",
+            b"GET /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        ] {
+            out.push(roundtrip(addr, request).await);
+        }
+        out
+    })
+    .await;
+
+    let acao = |response: &str| {
+        let head = response.split("\r\n\r\n").next().unwrap_or(response);
+        head.lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("access-control-allow-origin"))
+            .map(|(_, v)| v.trim().to_string())
+            .collect::<Vec<_>>()
+    };
+    for (response, status) in responses[..5]
+        .iter()
+        .zip(["204", "200", "400", "500", "413"])
+    {
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response:?}"
+        );
+        assert_eq!(acao(response), vec!["*"], "{response:?}");
+        assert_eq!(
+            header_count(response, "access-control-allow-credentials"),
+            0,
+            "{response:?}"
+        );
+    }
+    assert!(
+        responses[5].starts_with("HTTP/1.1 200"),
+        "{:?}",
+        responses[5]
+    );
+    assert_eq!(acao(&responses[5]), vec!["https://app.example"]);
+    assert_eq!(
+        header_count(&responses[5], "access-control-allow-credentials"),
+        1
+    );
+}

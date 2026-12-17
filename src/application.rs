@@ -49,8 +49,12 @@ pub struct Application {
     http3_config: Http3Config,
     /// Shared HTTP/3 statistics
     http3_stats: Arc<Http3Stats>,
-    /// Optional CORS configuration applied to every response
+    /// Optional CORS configuration applied to every response outside the
+    /// path-scoped policies below
     cors_config: Option<Arc<CorsConfig>>,
+    /// Path-scoped CORS policies (see [`Application::with_cors_for_paths`]),
+    /// in registration order, each prefix already normalized and present once.
+    cors_scoped: Vec<(String, Arc<CorsConfig>)>,
     /// Global guards (see [`Application::with_guard`]), evaluated for every
     /// request after global middleware and before routing. Module guards are
     /// not here: they are bound to their module's routes at registration (see
@@ -347,7 +351,10 @@ fn body_timeout_response() -> HttpResponse {
 #[derive(Clone)]
 pub(crate) struct ServeState {
     router: Arc<OptimizedRouter>,
-    cors: Option<Arc<CorsConfig>>,
+    /// The CORS policies, `None` when none is configured. Never read directly:
+    /// every consumer goes through [`ServeState::cors_for`] with the request's
+    /// path, because the policy depends on it.
+    cors: Option<Arc<CorsPolicy>>,
     /// Global guards; route-scoped guards live on the routes themselves.
     guards: Arc<[Arc<dyn Guard>]>,
     /// Global middleware, `None` when none is configured so the common case
@@ -406,7 +413,10 @@ impl ServeState {
     /// Serve with CORS configured, for tests.
     #[cfg(all(test, any(feature = "h1-backend", feature = "http3")))]
     pub(crate) fn with_cors_for_test(mut self, cors: CorsConfig) -> Self {
-        self.cors = Some(Arc::new(cors));
+        self.cors = Some(Arc::new(CorsPolicy {
+            global: Some(Arc::new(cors)),
+            scoped: Vec::new(),
+        }));
         self
     }
 
@@ -493,6 +503,91 @@ impl ServeState {
             ..self
         }
     }
+
+    /// The CORS policy for a request to `path`, if any applies.
+    ///
+    /// `path` is the request's path without its query — the canonical one
+    /// once [`admit`] has rewritten the target, or the path as sent for the
+    /// `400` that refuses to canonicalize it. Every place a response is given
+    /// CORS headers asks here rather than reading a single configuration, so
+    /// the preflight, the early rejections, routed and error responses and the
+    /// fail-closed `500` all answer with the same policy for the same path, on
+    /// every transport.
+    pub(crate) fn cors_for(&self, path: &str) -> Option<&CorsConfig> {
+        self.cors
+            .as_deref()
+            .and_then(|policy| policy.for_path(path))
+    }
+}
+
+/// Every CORS policy a server answers with: the application-wide one from
+/// [`Application::with_cors`] and the path-scoped ones from
+/// [`Application::with_cors_for_paths`].
+#[derive(Debug)]
+pub(crate) struct CorsPolicy {
+    global: Option<Arc<CorsConfig>>,
+    /// Normalized prefixes, longest first, so the first match is the longest.
+    /// Two distinct prefixes of the same length can never both match one path
+    /// on a segment boundary, so the order among equals does not matter.
+    scoped: Vec<(String, Arc<CorsConfig>)>,
+}
+
+impl CorsPolicy {
+    /// The policy set for an application's configuration, or `None` when it
+    /// configures no CORS at all — so a server without CORS pays nothing for it
+    /// per request, as before scoped policies existed.
+    fn new(global: Option<Arc<CorsConfig>>, scoped: &[(String, Arc<CorsConfig>)]) -> Option<Self> {
+        if global.is_none() && scoped.is_empty() {
+            return None;
+        }
+        let mut scoped = scoped.to_vec();
+        scoped.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
+        Some(Self { global, scoped })
+    }
+
+    /// The longest scoped prefix covering `path`, else the global policy.
+    fn for_path(&self, path: &str) -> Option<&CorsConfig> {
+        for (prefix, config) in &self.scoped {
+            if let Some(rest) = path.strip_prefix(prefix.as_str())
+                && (rest.is_empty() || rest.starts_with('/'))
+            {
+                return Some(config);
+            }
+        }
+        self.global.as_deref()
+    }
+}
+
+/// A [`Application::with_cors_for_paths`] prefix in the one spelling a request
+/// path is matched in: canonical, as [`canonicalize_path`](crate::routing::canonicalize_path)
+/// leaves the request's own path, and without a trailing `/`, so `/oauth` and
+/// `/oauth/` are the same scope.
+///
+/// Panics on a prefix that could never match a canonical request path, or that
+/// would match every one; see the method's `# Panics`.
+fn scoped_cors_prefix(raw: String) -> String {
+    assert!(
+        raw.starts_with('/'),
+        "with_cors_for_paths: prefix {raw:?} must start with `/`"
+    );
+    assert!(
+        !raw.contains(['?', '#']),
+        "with_cors_for_paths: prefix {raw:?} must be a path alone, without a query or fragment"
+    );
+    let canonical = match crate::routing::canonicalize_path(&raw) {
+        Ok(path) => path.into_owned(),
+        Err(rejection) => {
+            panic!("with_cors_for_paths: prefix {raw:?} is not a valid path: {rejection}")
+        }
+    };
+    // Canonical form has no runs of `/`, so at most one trailing slash is left.
+    let prefix = canonical.strip_suffix('/').unwrap_or(&canonical);
+    assert!(
+        !prefix.is_empty(),
+        "with_cors_for_paths: prefix {raw:?} is the root path, which covers every \
+         request; use `Application::with_cors` for an application-wide policy"
+    );
+    prefix.to_string()
 }
 
 /// CORS configuration for the application.
@@ -541,6 +636,7 @@ impl Application {
             http3_config: Http3Config::default(),
             http3_stats: Arc::new(Http3Stats::new()),
             cors_config: None,
+            cors_scoped: Vec::new(),
             guards: Vec::new(),
             middleware: MiddlewareChain::new(),
             max_body_size: DEFAULT_MAX_BODY_SIZE,
@@ -612,8 +708,119 @@ impl Application {
     /// [`listen_on`](Self::listen_on) consulted this configuration and every
     /// TLS listener silently ignored it, so an HTTPS server got no CORS headers
     /// at all.
+    ///
+    /// # Per-path policies
+    ///
+    /// This policy covers every path that no
+    /// [`with_cors_for_paths`](Self::with_cors_for_paths) scope covers. Use that
+    /// to give some paths a different policy — for example public OAuth
+    /// endpoints any origin may call, beside a credentialed policy for the
+    /// application's own front end.
     pub fn with_cors(mut self, config: CorsConfig) -> Self {
         self.cors_config = Some(Arc::new(config));
+        self
+    }
+
+    /// Configure a CORS policy for the paths under `prefixes`, replacing the
+    /// [`with_cors`](Self::with_cors) policy there.
+    ///
+    /// `with_cors` gives a whole application one policy, and some applications
+    /// need two. A single-page app calling its API with cookies needs its own
+    /// origin and `Access-Control-Allow-Credentials: true`; the OAuth endpoints
+    /// beside it (`/oauth/token`, dynamic client registration under RFC 7591,
+    /// metadata under `/.well-known/` per RFC 8414) are called by browser-based
+    /// clients from origins nobody can list in advance, and need
+    /// `Access-Control-Allow-Origin: *` *without* credentials. One policy
+    /// cannot say both: the SPA's would refuse the OAuth clients, and the
+    /// wildcard one would drop the SPA's credentials (the wildcard rule below
+    /// forbids the pair).
+    ///
+    /// ```
+    /// use armature_core::{Application, Container, CorsConfig, Router};
+    ///
+    /// let app = Application::new(Container::new(), Router::new())
+    ///     // The front end: its own origin, with cookies.
+    ///     .with_cors(CorsConfig::new("https://app.example").with_credentials())
+    ///     // Public OAuth endpoints: any origin, no credentials.
+    ///     .with_cors_for_paths(
+    ///         ["/oauth", "/.well-known"],
+    ///         CorsConfig::new("*").allow_headers("Content-Type, Authorization"),
+    ///     );
+    /// # let _ = app;
+    /// ```
+    ///
+    /// # What a scope covers
+    ///
+    /// A prefix covers the path it names and every path below it, on a `/`
+    /// boundary: `/oauth` covers `/oauth`, `/oauth/` and `/oauth/token`, never
+    /// `/oauthx`. A trailing `/` on the prefix changes nothing (`"/oauth/"` is
+    /// `"/oauth"`). Matching is exact, byte for byte, against the request's
+    /// path **after** [`canonicalize_path`](crate::routing::canonicalize_path)
+    /// and without its query — the same spelling routing uses, so
+    /// `//oauth//token` and `/%6Fauth/token` are under `/oauth` too, and a
+    /// query cannot move a request into or out of a scope. The prefix is
+    /// canonicalized the same way when it is registered. The one exception is
+    /// the `400` answered to a path that cannot be canonicalized: it is refused
+    /// before there is a canonical spelling, so its policy is resolved on the
+    /// path as sent.
+    ///
+    /// The scope is decided from the canonical path before global middleware
+    /// runs, as the preflight is: a middleware that rewrites the request's
+    /// path does not move it into another policy.
+    ///
+    /// # Precedence
+    ///
+    /// For each request the longest prefix covering its path wins, whatever
+    /// order the scopes were added in; a path no scope covers gets the
+    /// `with_cors` policy, and with no `with_cors` configured, no CORS at all —
+    /// its responses carry no CORS headers and an `OPTIONS` to it is routed
+    /// like any other request rather than answered as a preflight. This method
+    /// can be called any number of times; each call adds one policy covering
+    /// all of its prefixes. Naming a prefix a second time (in this call or a
+    /// later one) replaces its policy with the later one.
+    ///
+    /// # What the policy applies to
+    ///
+    /// Everything `with_cors` applies to, chosen per path: the preflight
+    /// answer, every response including errors and the early rejections (an
+    /// over-limit body, an unmatched route) answered before the body is read,
+    /// and the fail-closed `500` sent in place of a response that cannot go on
+    /// the wire — on every listener and every transport (HTTP/1.1, HTTP/2,
+    /// HTTP/3). The rules `with_cors` follows hold per policy:
+    /// `Access-Control-Allow-Credentials` is never sent with an
+    /// `Access-Control-Allow-Origin` of `*`, and a handler that sets its own
+    /// `Access-Control-Allow-Origin` keeps it. What `with_cors` leaves
+    /// undecorated stays undecorated under any policy: a request refused before
+    /// it reaches the application's pipeline (a malformed authority, HTTP/3
+    /// early data told to wait, and on the `h1-backend` transport a declared
+    /// body length over the cap, which `armature-h1` refuses itself).
+    ///
+    /// An empty `prefixes` adds nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a prefix that is misconfigured, at the call rather than by
+    /// silently never matching once serving:
+    ///
+    /// * one that does not start with `/`;
+    /// * one carrying a query (`?`) or fragment (`#`) — requests are matched
+    ///   on their path alone;
+    /// * one that [`canonicalize_path`](crate::routing::canonicalize_path)
+    ///   rejects (a `.` or `..` segment, an encoded separator, a bad escape),
+    ///   since no request path is ever that spelling;
+    /// * the root `/`, which would cover every request — that is what
+    ///   [`with_cors`](Self::with_cors) is for.
+    pub fn with_cors_for_paths<I, S>(mut self, prefixes: I, config: CorsConfig) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let config = Arc::new(config);
+        for prefix in prefixes {
+            let prefix = scoped_cors_prefix(prefix.into());
+            self.cors_scoped.retain(|(existing, _)| *existing != prefix);
+            self.cors_scoped.push((prefix, Arc::clone(&config)));
+        }
         self
     }
 
@@ -783,10 +990,10 @@ impl Application {
     /// the next `listen_*` method to be written can pass `None` again and
     /// silently disable CORS a second time, and nothing would catch it. With no
     /// parameter there is nothing to get wrong.
-    fn serve_state(&self) -> ServeState {
+    pub(crate) fn serve_state(&self) -> ServeState {
         ServeState {
             router: Arc::new(OptimizedRouter::from_router(&self.router)),
-            cors: self.cors_config.clone(),
+            cors: CorsPolicy::new(self.cors_config.clone(), &self.cors_scoped).map(Arc::new),
             guards: self.guards.clone().into(),
             middleware: (!self.middleware.is_empty()).then(|| self.middleware.clone()),
             max_body_size: self.max_body_size,
@@ -1003,6 +1210,7 @@ impl Application {
             http3_config: Http3Config::default(),
             http3_stats: Arc::new(Http3Stats::new()),
             cors_config: None,
+            cors_scoped: Vec::new(),
             guards: Vec::new(),
             middleware: MiddlewareChain::new(),
             max_body_size: DEFAULT_MAX_BODY_SIZE,
@@ -3308,7 +3516,7 @@ pub(crate) async fn handle_request(
         Admission::Proceed(resolution) => resolution,
         Admission::Respond(response, with_cors) => {
             let cors = if with_cors {
-                state.cors.as_deref()
+                state.cors_for(armature_req.path_only())
             } else {
                 None
             };
@@ -3354,7 +3562,7 @@ pub(crate) async fn handle_request(
         Err(err) => {
             return Ok(to_hyper_response(
                 body_read_rejection(&err, &method, armature_req.path_only(), &state),
-                state.cors.as_deref(),
+                state.cors_for(armature_req.path_only()),
                 &method,
                 armature_req.path_only(),
             ));
@@ -3372,7 +3580,7 @@ pub(crate) async fn handle_request(
         .map_or(target_handle.as_str(), |(p, _)| p);
     Ok(to_hyper_response(
         dispatch_request(armature_req, &state, start, resolution).await,
-        state.cors.as_deref(),
+        state.cors_for(path),
         &method,
         path,
     ))
@@ -3465,7 +3673,7 @@ pub(crate) async fn dispatch_via_h1(
         Admission::Proceed(resolution) => resolution,
         Admission::Respond(response, with_cors) => {
             let cors = if with_cors {
-                state.cors.as_deref()
+                state.cors_for(armature_req.path_only())
             } else {
                 None
             };
@@ -3502,7 +3710,7 @@ pub(crate) async fn dispatch_via_h1(
             };
             return to_h1_response(
                 response,
-                state.cors.as_deref(),
+                state.cors_for(armature_req.path_only()),
                 &method,
                 armature_req.path_only(),
             );
@@ -3511,7 +3719,7 @@ pub(crate) async fn dispatch_via_h1(
             let response = body_read_rejection(&err, &method, armature_req.path_only(), &state);
             return to_h1_response(
                 response,
-                state.cors.as_deref(),
+                state.cors_for(armature_req.path_only()),
                 &method,
                 armature_req.path_only(),
             );
@@ -3534,7 +3742,7 @@ pub(crate) async fn dispatch_via_h1(
 
     to_h1_response(
         dispatch_request(armature_req, &state, start, resolution).await,
-        state.cors.as_deref(),
+        state.cors_for(path),
         &method,
         path,
     )
@@ -3559,7 +3767,7 @@ pub(crate) async fn dispatch_via_h3<E: std::fmt::Display>(
         Admission::Proceed(resolution) => resolution,
         Admission::Respond(response, with_cors) => {
             let cors = if with_cors {
-                state.cors.as_deref()
+                state.cors_for(armature_req.path_only())
             } else {
                 None
             };
@@ -3585,7 +3793,7 @@ pub(crate) async fn dispatch_via_h3<E: std::fmt::Display>(
                 return to_hyper_response(
                     Error::BadRequest("Content-Length does not match the body".to_string())
                         .to_client_response(),
-                    state.cors.as_deref(),
+                    state.cors_for(armature_req.path_only()),
                     &method,
                     armature_req.path_only(),
                 );
@@ -3600,7 +3808,7 @@ pub(crate) async fn dispatch_via_h3<E: std::fmt::Display>(
             }
             return to_hyper_response(
                 body_read_rejection(&err, &method, armature_req.path_only(), state),
-                state.cors.as_deref(),
+                state.cors_for(armature_req.path_only()),
                 &method,
                 armature_req.path_only(),
             );
@@ -3613,7 +3821,7 @@ pub(crate) async fn dispatch_via_h3<E: std::fmt::Display>(
         .map_or(target_handle.as_str(), |(p, _)| p);
     to_hyper_response(
         dispatch_request(armature_req, state, start, resolution).await,
-        state.cors.as_deref(),
+        state.cors_for(path),
         &method,
         path,
     )
@@ -3690,6 +3898,7 @@ pub(crate) async fn admit(req: &mut HttpRequest, state: &ServeState) -> Admissio
     // 2. CORS preflight, before the body.
     if let Some(preflight) = cors_preflight(
         &req.method,
+        req.path_only(),
         || req.headers.contains_key("access-control-request-method"),
         state,
     ) {
@@ -3733,12 +3942,17 @@ pub(crate) async fn admit(req: &mut HttpRequest, state: &ServeState) -> Admissio
 /// it at the same point: before the body is read. Moving it after the read would
 /// have an `OPTIONS` carrying a body pay for that body before being answered
 /// with a response that never looks at it.
+///
+/// `path` is the request's canonical path, which picks the policy (see
+/// [`ServeState::cors_for`]). A path no policy covers gets no preflight answer
+/// at all, and its `OPTIONS` routes like any other request.
 fn cors_preflight(
     method: &crate::Method,
+    path: &str,
     is_preflight: impl FnOnce() -> bool,
     state: &ServeState,
 ) -> Option<HttpResponse> {
-    let cors = state.cors.as_deref()?;
+    let cors = state.cors_for(path)?;
     if method != "OPTIONS" {
         return None;
     }
@@ -4764,7 +4978,7 @@ mod tests {
             .with_cors(CorsConfig::new("*").with_credentials())
             .serve_state();
 
-        let preflight = cors_preflight(&crate::Method::Options, || true, &state)
+        let preflight = cors_preflight(&crate::Method::Options, "/", || true, &state)
             .expect("a preflight answer is owed");
 
         assert_eq!(preflight.status, 204);
@@ -4783,7 +4997,7 @@ mod tests {
             .with_cors(CorsConfig::new("https://configured.test").with_credentials())
             .serve_state();
 
-        let preflight = cors_preflight(&crate::Method::Options, || true, &state)
+        let preflight = cors_preflight(&crate::Method::Options, "/", || true, &state)
             .expect("a preflight answer is owed");
 
         assert_eq!(
@@ -6918,5 +7132,425 @@ mod tests {
             "a hanging filter must not block the caller past the configured \
              timeout, took {elapsed:?}"
         );
+    }
+
+    /// Path-scoped CORS policies ([`Application::with_cors_for_paths`]).
+    ///
+    /// Driven through a live hyper connection served by [`handle_request`]
+    /// rather than by calling the helpers, because the requirement is that
+    /// every consumer of the CORS configuration resolves the policy for the
+    /// request's path — the preflight, the early rejections, routed and error
+    /// responses, the fail-closed 500 — and only the serve path exercises all
+    /// of them together.
+    mod path_scoped_cors {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const APP: &str = "https://app.example";
+
+        async fn ok(_req: HttpRequest) -> Result<HttpResponse, Error> {
+            Ok(HttpResponse::ok().with_body(b"ok".to_vec()))
+        }
+
+        async fn bad_request(_req: HttpRequest) -> Result<HttpResponse, Error> {
+            Err(Error::BadRequest("nope".to_string()))
+        }
+
+        /// A response whose header name cannot go on the wire, so the
+        /// converter answers its fail-closed 500 instead.
+        async fn unemittable(_req: HttpRequest) -> Result<HttpResponse, Error> {
+            let mut response = HttpResponse::ok();
+            response
+                .headers
+                .insert("X Bad".to_string(), "fine".to_string());
+            Ok(response)
+        }
+
+        fn router() -> Router {
+            let mut router = Router::new();
+            router.get("/oauth/ok", ok);
+            router.get("/oauth/fail", bad_request);
+            router.get("/oauth/unemittable", unemittable);
+            router.post("/oauth/token", ok);
+            router.get("/graphql", ok);
+            router.get("/.well-known/oauth-authorization-server", ok);
+            router.get("/other", ok);
+            router
+        }
+
+        /// The SPA-plus-public-OAuth shape the feature exists for: a
+        /// credentialed global policy, and a wildcard one on `/oauth`. The two
+        /// `Access-Control-Allow-Headers` values differ so a preflight shows
+        /// which policy answered it.
+        fn spa_with_public_oauth() -> Application {
+            Application::new(Container::new(), router())
+                .with_cors(
+                    CorsConfig::new(APP)
+                        .with_credentials()
+                        .allow_headers("X-App"),
+                )
+                .with_cors_for_paths(["/oauth"], CorsConfig::new("*").allow_headers("X-Public"))
+        }
+
+        /// Send one raw HTTP/1.1 request to `state` over a live hyper
+        /// connection and return the raw response.
+        async fn roundtrip(state: ServeState, request: &[u8]) -> String {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(move |req: Request<IncomingBody>| {
+                    let state = state.clone();
+                    async move { handle_request(req, state).await }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(request).await.unwrap();
+            let mut raw = Vec::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read_to_end(&mut raw),
+            )
+            .await;
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+
+        async fn preflight(state: ServeState, path: &str) -> String {
+            let request = format!(
+                "OPTIONS {path} HTTP/1.1\r\nHost: a\r\nOrigin: https://other.example\r\n\
+                 Access-Control-Request-Method: POST\r\nConnection: close\r\n\r\n"
+            );
+            roundtrip(state, request.as_bytes()).await
+        }
+
+        async fn get(state: ServeState, path: &str) -> String {
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: a\r\nOrigin: https://other.example\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            roundtrip(state, request.as_bytes()).await
+        }
+
+        /// Every value of header `name` in the response head.
+        fn header(response: &str, name: &str) -> Vec<String> {
+            let head = response.split("\r\n\r\n").next().unwrap_or(response);
+            head.lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim().to_string())
+                .collect()
+        }
+
+        fn status(response: &str) -> &str {
+            response.split_whitespace().nth(1).unwrap_or("")
+        }
+
+        /// The response carries exactly `origin` as its one ACAO, and the
+        /// credentials header exactly when `credentials`.
+        fn assert_policy(response: &str, origin: &str, credentials: bool) {
+            assert_eq!(
+                header(response, "access-control-allow-origin"),
+                vec![origin.to_string()],
+                "{response}"
+            );
+            let expected: Vec<String> = if credentials {
+                vec!["true".to_string()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                header(response, "access-control-allow-credentials"),
+                expected,
+                "{response}"
+            );
+        }
+
+        fn assert_no_cors(response: &str) {
+            assert!(
+                header(response, "access-control-allow-origin").is_empty(),
+                "{response}"
+            );
+            assert!(
+                header(response, "access-control-allow-credentials").is_empty(),
+                "{response}"
+            );
+        }
+
+        #[tokio::test]
+        async fn scoped_preflight_uses_scoped_policy() {
+            let state = spa_with_public_oauth().serve_state();
+            let response = preflight(state, "/oauth/register").await;
+            assert_eq!(status(&response), "204", "{response}");
+            assert_policy(&response, "*", false);
+            assert_eq!(
+                header(&response, "access-control-allow-headers"),
+                vec!["X-Public".to_string()]
+            );
+            assert_eq!(
+                header(&response, "access-control-allow-methods"),
+                vec![CorsConfig::new("*").allow_methods]
+            );
+        }
+
+        #[tokio::test]
+        async fn unscoped_preflight_keeps_global_policy() {
+            let state = spa_with_public_oauth().serve_state();
+            let response = preflight(state, "/graphql").await;
+            assert_eq!(status(&response), "204", "{response}");
+            assert_policy(&response, APP, true);
+            assert_eq!(
+                header(&response, "access-control-allow-headers"),
+                vec!["X-App".to_string()]
+            );
+        }
+
+        #[tokio::test]
+        async fn scoped_response_and_error_use_scoped_policy() {
+            let state = spa_with_public_oauth().serve_state();
+
+            let response = get(state.clone(), "/oauth/ok").await;
+            assert_eq!(status(&response), "200", "{response}");
+            assert_policy(&response, "*", false);
+
+            let response = get(state.clone(), "/oauth/fail").await;
+            assert_eq!(status(&response), "400", "{response}");
+            assert_policy(&response, "*", false);
+
+            // The unrouted 404 is answered at admission, before the body.
+            let response = get(state.clone(), "/oauth/missing").await;
+            assert_eq!(status(&response), "404", "{response}");
+            assert_policy(&response, "*", false);
+
+            // The fail-closed 500 the converter substitutes for a response it
+            // cannot put on the wire.
+            let response = get(state.clone(), "/oauth/unemittable").await;
+            assert_eq!(status(&response), "500", "{response}");
+            assert_policy(&response, "*", false);
+
+            // And the global policy still holds everywhere else.
+            let response = get(state, "/graphql").await;
+            assert_eq!(status(&response), "200", "{response}");
+            assert_policy(&response, APP, true);
+        }
+
+        #[tokio::test]
+        async fn prefix_is_segment_bounded() {
+            let state = spa_with_public_oauth().serve_state();
+            assert_policy(&preflight(state.clone(), "/oauthx").await, APP, true);
+            assert_policy(&preflight(state.clone(), "/oauthx/y").await, APP, true);
+            assert_policy(&preflight(state.clone(), "/oauth").await, "*", false);
+            assert_policy(&preflight(state.clone(), "/oauth/").await, "*", false);
+            assert_policy(&preflight(state.clone(), "/oauth/a/b").await, "*", false);
+            // Resolved on the canonical path, query excluded.
+            assert_policy(&preflight(state.clone(), "//oauth//a").await, "*", false);
+            assert_policy(&preflight(state.clone(), "/%6Fauth/a").await, "*", false);
+            assert_policy(&preflight(state, "/graphql?x=/oauth").await, APP, true);
+
+            let trailing = Application::new(Container::new(), router())
+                .with_cors(CorsConfig::new(APP).with_credentials())
+                .with_cors_for_paths(["/oauth/"], CorsConfig::new("*"))
+                .serve_state();
+            assert_policy(&preflight(trailing.clone(), "/oauth").await, "*", false);
+            assert_policy(&preflight(trailing.clone(), "/oauth/a").await, "*", false);
+            assert_policy(&preflight(trailing, "/oauthx").await, APP, true);
+        }
+
+        #[tokio::test]
+        async fn longest_prefix_wins() {
+            // Registered shortest-last, so registration order cannot be what
+            // decides.
+            let state = Application::new(Container::new(), router())
+                .with_cors_for_paths(["/a/b"], CorsConfig::new("https://y.example"))
+                .with_cors_for_paths(["/a"], CorsConfig::new("https://x.example"))
+                .serve_state();
+            assert_policy(
+                &preflight(state.clone(), "/a/b/c").await,
+                "https://y.example",
+                false,
+            );
+            assert_policy(
+                &preflight(state.clone(), "/a/b").await,
+                "https://y.example",
+                false,
+            );
+            assert_policy(
+                &preflight(state.clone(), "/a/c").await,
+                "https://x.example",
+                false,
+            );
+            assert_policy(&preflight(state, "/a/bc").await, "https://x.example", false);
+        }
+
+        #[tokio::test]
+        async fn a_repeated_prefix_takes_the_later_policy() {
+            let state = Application::new(Container::new(), router())
+                .with_cors_for_paths(["/oauth"], CorsConfig::new("https://first.example"))
+                .with_cors_for_paths(["/oauth/"], CorsConfig::new("https://second.example"))
+                .serve_state();
+            assert_policy(
+                &preflight(state, "/oauth/x").await,
+                "https://second.example",
+                false,
+            );
+        }
+
+        #[tokio::test]
+        async fn one_call_covers_every_prefix_it_names() {
+            let state = Application::new(Container::new(), router())
+                .with_cors_for_paths(
+                    vec!["/oauth".to_string(), "/.well-known".to_string()],
+                    CorsConfig::new("*"),
+                )
+                .serve_state();
+            assert_policy(&preflight(state.clone(), "/oauth/x").await, "*", false);
+            assert_policy(
+                &get(state.clone(), "/.well-known/oauth-authorization-server").await,
+                "*",
+                false,
+            );
+            assert_no_cors(&get(state, "/other").await);
+        }
+
+        #[tokio::test]
+        async fn scoped_only_app() {
+            let state = Application::new(Container::new(), router())
+                .with_cors_for_paths(["/.well-known"], CorsConfig::new("*"))
+                .serve_state();
+
+            let response = get(state.clone(), "/.well-known/oauth-authorization-server").await;
+            assert_eq!(status(&response), "200", "{response}");
+            assert_policy(&response, "*", false);
+
+            let response = preflight(state.clone(), "/.well-known/anything").await;
+            assert_eq!(status(&response), "204", "{response}");
+            assert_policy(&response, "*", false);
+
+            let response = get(state.clone(), "/other").await;
+            assert_eq!(status(&response), "200", "{response}");
+            assert_no_cors(&response);
+
+            // Outside every scope a preflight is not intercepted: it routes
+            // like any other OPTIONS, as it would with no CORS at all.
+            let response = preflight(state, "/other").await;
+            assert!(
+                matches!(status(&response), "404" | "405"),
+                "routed, not answered as a preflight: {response}"
+            );
+            assert_no_cors(&response);
+        }
+
+        #[tokio::test]
+        async fn early_rejection_uses_path_policy() {
+            let state = spa_with_public_oauth().with_max_body_size(16).serve_state();
+
+            // Declared length over the cap: refused at admission.
+            let response = roundtrip(
+                state.clone(),
+                b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(status(&response), "413", "{response}");
+            assert_policy(&response, "*", false);
+
+            // Streamed over the cap: refused while reading the body.
+            let response = roundtrip(
+                state.clone(),
+                b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\
+                  Connection: close\r\n\r\n20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n",
+            )
+            .await;
+            assert_eq!(status(&response), "413", "{response}");
+            assert_policy(&response, "*", false);
+
+            // A non-canonical path is refused before it is canonicalized, so
+            // its policy is resolved on the path as sent.
+            let response = get(state.clone(), "/oauth/%2Fx").await;
+            assert_eq!(status(&response), "400", "{response}");
+            assert_policy(&response, "*", false);
+
+            let response = roundtrip(
+                state,
+                b"POST /graphql HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(status(&response), "413", "{response}");
+            assert_policy(&response, APP, true);
+        }
+
+        #[test]
+        #[should_panic(expected = "the root path")]
+        fn root_prefix_rejected() {
+            let _ = Application::new(Container::new(), Router::new())
+                .with_cors_for_paths(["/"], CorsConfig::new("*"));
+        }
+
+        #[test]
+        #[should_panic(expected = "must start with `/`")]
+        fn a_relative_prefix_is_rejected() {
+            let _ = Application::new(Container::new(), Router::new())
+                .with_cors_for_paths(["oauth"], CorsConfig::new("*"));
+        }
+
+        #[test]
+        #[should_panic(expected = "query")]
+        fn a_prefix_with_a_query_is_rejected() {
+            let _ = Application::new(Container::new(), Router::new())
+                .with_cors_for_paths(["/oauth?x=1"], CorsConfig::new("*"));
+        }
+
+        #[test]
+        #[should_panic(expected = "not a valid path")]
+        fn a_prefix_the_canonicalizer_rejects_is_rejected() {
+            let _ = Application::new(Container::new(), Router::new())
+                .with_cors_for_paths(["/oauth/../x"], CorsConfig::new("*"));
+        }
+
+        /// HTTP/3 builds its answer with the same converter the TCP transports
+        /// use; this pins that its call sites pass the resolved policy too.
+        #[cfg(feature = "http3")]
+        #[tokio::test]
+        async fn http3_uses_the_path_scoped_policy() {
+            let mut router = Router::new();
+            router.post("/oauth/echo", echo_body_handler);
+            router.post("/echo", echo_body_handler);
+            let state = Application::new(Container::new(), router)
+                .with_cors(CorsConfig::new(APP).with_credentials())
+                .with_cors_for_paths(["/oauth"], CorsConfig::new("*"))
+                .with_max_body_size(4)
+                .serve_state();
+            let acao = |r: &Response<Full<Bytes>>| {
+                r.headers()
+                    .get_all("access-control-allow-origin")
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            };
+            let acac = |r: &Response<Full<Bytes>>| {
+                r.headers().contains_key("access-control-allow-credentials")
+            };
+
+            let response = h3_dispatch(&state, "/oauth/echo", vec![b"ab"]).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(acao(&response), vec!["*"]);
+            assert!(!acac(&response));
+
+            // Over the cap while streaming.
+            let response = h3_dispatch(&state, "/oauth/echo", vec![b"abc", b"def"]).await;
+            assert_eq!(response.status(), 413);
+            assert_eq!(acao(&response), vec!["*"]);
+
+            let response = h3_dispatch(&state, "/oauth/missing", vec![]).await;
+            assert_eq!(response.status(), 404);
+            assert_eq!(acao(&response), vec!["*"]);
+
+            let response = h3_dispatch(&state, "/echo", vec![b"ab"]).await;
+            assert_eq!(acao(&response), vec![APP]);
+            assert!(acac(&response));
+        }
     }
 }
