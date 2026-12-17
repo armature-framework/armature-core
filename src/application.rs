@@ -764,6 +764,11 @@ impl Application {
     /// before there is a canonical spelling, so its policy is resolved on the
     /// path as sent.
     ///
+    /// Scopes match paths, not routes: a request under a scoped prefix takes
+    /// that prefix's policy whichever route serves it, so a `/:param/...` route
+    /// can answer `/oauth/...` with the `/oauth` policy and another path with
+    /// the `with_cors` one.
+    ///
     /// The scope is decided from the canonical path before global middleware
     /// runs, as the preflight is: a middleware that rewrites the request's
     /// path does not move it into another policy.
@@ -791,9 +796,14 @@ impl Application {
     /// `Access-Control-Allow-Origin` of `*`, and a handler that sets its own
     /// `Access-Control-Allow-Origin` keeps it. What `with_cors` leaves
     /// undecorated stays undecorated under any policy: a request refused before
-    /// it reaches the application's pipeline (a malformed authority, HTTP/3
-    /// early data told to wait, and on the `h1-backend` transport a declared
-    /// body length over the cap, which `armature-h1` refuses itself).
+    /// it reaches the application's pipeline — a malformed authority, or HTTP/3
+    /// early data told to wait.
+    ///
+    /// PLACEHOLDER (to be revised with the `armature-h1` 0.7.3 `reject` hook):
+    /// on the `h1-backend` transport, which is the default, two answers that
+    /// `armature-h1` gives itself currently carry no CORS headers under any
+    /// policy, `with_cors` included — the `413` for a declared body length over
+    /// the cap, and the `503` when a handler overruns `handler_timeout`.
     ///
     /// An empty `prefixes` adds nothing.
     ///
@@ -7479,6 +7489,62 @@ mod tests {
             )
             .await;
             assert_eq!(status(&response), "413", "{response}");
+            assert_policy(&response, APP, true);
+        }
+
+        /// The documented rule that the scope is decided before global
+        /// middleware: with middleware configured, route resolution is
+        /// deferred until after it, and a rewrite of the request's path must
+        /// not move the response into another policy, in either direction —
+        /// nor may a global guard's refusal lose the policy of the path the
+        /// client asked for.
+        #[tokio::test]
+        async fn deferred_resolution_keeps_the_policy_of_the_path_sent() {
+            struct Rewrite;
+            #[async_trait::async_trait]
+            impl crate::middleware::Middleware for Rewrite {
+                async fn handle(
+                    &self,
+                    mut req: HttpRequest,
+                    next: crate::middleware::Next,
+                ) -> Result<HttpResponse, Error> {
+                    let to = match req.path_only() {
+                        "/oauth/legacy" => Some("/graphql"),
+                        "/legacy" => Some("/oauth/ok"),
+                        _ => None,
+                    };
+                    if let Some(to) = to {
+                        req.path = to.to_string().into();
+                    }
+                    next(req).await
+                }
+            }
+            /// Refuses `/oauth/ok` as it reaches the guard (after rewriting).
+            struct DenyOauthOk;
+            #[async_trait::async_trait]
+            impl Guard for DenyOauthOk {
+                async fn can_activate(&self, ctx: &crate::GuardContext) -> Result<bool, Error> {
+                    Ok(ctx.request.path_only() != "/oauth/ok")
+                }
+            }
+            let state = spa_with_public_oauth()
+                .use_middleware(Rewrite)
+                .with_guard(Arc::new(DenyOauthOk))
+                .serve_state();
+
+            // Rewritten out of the scope: served by `/graphql`, still scoped.
+            let response = get(state.clone(), "/oauth/legacy").await;
+            assert_eq!(status(&response), "200", "{response}");
+            assert_policy(&response, "*", false);
+
+            // Refused by the global guard under the scope.
+            let response = get(state.clone(), "/oauth/ok").await;
+            assert_eq!(status(&response), "403", "{response}");
+            assert_policy(&response, "*", false);
+
+            // Rewritten into the scope and refused there: still global.
+            let response = get(state, "/legacy").await;
+            assert_eq!(status(&response), "403", "{response}");
             assert_policy(&response, APP, true);
         }
 
