@@ -46,18 +46,18 @@ const STOP_MARGIN: Duration = Duration::from_secs(2);
 /// message of the panic that ended the thread instead.
 type ServeOutcome = Result<std::io::Result<()>, String>;
 
-/// `armature-h1`'s stand-in for "no deadline".
+/// A write deadline far enough out to mean "none".
 ///
-/// `Limits` takes a bare `Duration`, so an absent deadline has to be spelled as
-/// a very large one. `Duration::MAX` is not usable — the deadline is added to an
-/// `Instant` — and this is deliberately the same magnitude as `armature-h1`'s
-/// own `deadline::FAR_FUTURE`, which its author chose to stay well inside
-/// tokio's representable timer range.
-///
-/// Used for `body_timeout`, which the application's
-/// [`BodyReadPolicy`](crate::BodyReadPolicy) supersedes, and for a write
-/// deadline the caller explicitly turns off; see
+/// Used for a write deadline the caller explicitly turns off; see
 /// [`PipelineConfig::write_timeout`](crate::pipeline::PipelineConfig::write_timeout).
+/// `armature-h1` arms the write deadline with a checked add that falls back
+/// to its own `deadline::FAR_FUTURE` (a year) when the sum overflows, so
+/// `Duration::MAX` there would mean the same year, not "off"; this spells
+/// that year out, at the same magnitude, rather than rely on the fallback.
+///
+/// `body_timeout` does not use it: since 0.7.3 `armature-h1` treats a body
+/// deadline whose `Instant` would overflow as none at all, and
+/// `Duration::MAX` is the documented way to say so (see `h1_config`).
 const NO_DEADLINE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// Signals shutdown when dropped.
@@ -160,23 +160,28 @@ pub(crate) fn h1_config(
         // `dispatch_via_h1` reads through `read_body(max_body_size)` and
         // answers a streamed overrun with the framework's 413 envelope — but a
         // bound that only holds while every future code path remembers to
-        // apply it is not a bound. The cost: a *declared* `Content-Length`
-        // over the cap is now refused by `armature-h1`'s `framing::decide`
-        // with its own bare 413 and a close, before the service runs, rather
-        // than with the JSON envelope (and CORS headers) the other transports
-        // send. Refusing early and cheaply wins over the nicer body.
+        // apply it is not a bound. A *declared* `Content-Length` over the cap
+        // is therefore refused by `armature-h1`'s `framing::decide`, before
+        // the service runs, with a 413 and a close. It is not bare: the
+        // service's `reject` hook (`ArmatureH1`, `reject_via_h1`) gives it the
+        // same JSON envelope and per-path CORS headers the other transports
+        // send.
         max_body_bytes: max_body_size as u64,
         idle_timeout: pipeline.keep_alive_timeout,
         // All three come from `PipelineConfig` rather than from
         // `Limits::default()`, and they default differently on purpose.
         //
         // `handler_timeout` is the handler deadline: it races the handler
-        // future and answers a bare `503` and a close when it expires. It
+        // future and answers a `503` and a close when it expires (shaped by
+        // `reject_via_h1` like every transport rejection). It
         // follows `request_timeout`, `None` by default, because a finite
         // default would cancel every long-poll and SSE stream.
         //
-        // `body_timeout` bounds only the body's arrival, and is left
-        // unbounded: `dispatch_via_h1` already reads the body under the
+        // `body_timeout` bounds only the body's arrival, and is switched off
+        // (`Duration::MAX`, which `armature-h1` 0.7.3 reads as no deadline:
+        // it never arms one, so it never answers a body-timeout 408 and never
+        // keeps a copy of the head to offer one to `reject`):
+        // `dispatch_via_h1` already reads the body under the
         // application's `BodyReadPolicy` (inactivity + minimum rate), which
         // is finite by default and the same on every transport. A fixed total
         // on top of it would cap how large an upload a slow-but-steady client
@@ -188,7 +193,7 @@ pub(crate) fn h1_config(
         // deadline lets a client hold a worker's connection slot, its fd and
         // its whole response buffer indefinitely by shrinking its receive
         // window to zero — an unauthenticated hold costing one socket.
-        body_timeout: NO_DEADLINE,
+        body_timeout: Duration::MAX,
         handler_timeout: pipeline.request_timeout,
         write_timeout: pipeline.write_timeout.unwrap_or(NO_DEADLINE),
         // `header_timeout` is left at the default on purpose: it bounds how
@@ -634,14 +639,15 @@ mod tests {
         assert_eq!(
             cfg.limits.handler_timeout, None,
             "no handler deadline unless the caller asks for one: a finite one \
-             would cancel every long-poll with a bare 503, no envelope, and \
-             nothing logged"
+             would cancel every long-poll with a 503"
         );
-        assert!(
-            cfg.limits.body_timeout >= Duration::from_secs(300 * 24 * 60 * 60),
+        assert_eq!(
+            cfg.limits.body_timeout,
+            Duration::MAX,
             "the body is bounded by the BodyReadPolicy; inheriting \
              armature-h1's 30s total would cut off slow-but-steady uploads \
-             that every other transport accepts"
+             that every other transport accepts, and `Duration::MAX` is the \
+             value armature-h1 reads as no body deadline at all"
         );
         assert_eq!(
             cfg.limits.write_timeout,
