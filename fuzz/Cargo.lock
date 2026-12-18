@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "armature-core"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "armature-h1",
  "async-trait",

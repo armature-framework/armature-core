@@ -10,6 +10,8 @@ Changes at or before `0.6.0` are recorded in the workspace
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-17
+
 ### Changed
 
 - Requires `armature-h1` 0.7.3.
