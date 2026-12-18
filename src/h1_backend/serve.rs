@@ -50,10 +50,11 @@ type ServeOutcome = Result<std::io::Result<()>, String>;
 ///
 /// Used for a write deadline the caller explicitly turns off; see
 /// [`PipelineConfig::write_timeout`](crate::pipeline::PipelineConfig::write_timeout).
-/// `armature-h1` arms the write deadline with a checked add that falls back
-/// to its own `deadline::FAR_FUTURE` (a year) when the sum overflows, so
-/// `Duration::MAX` there would mean the same year, not "off"; this spells
-/// that year out, at the same magnitude, rather than rely on the fallback.
+/// `armature-h1` arms the write deadline with a saturating round-up and a
+/// checked add that falls back to its own `deadline::FAR_FUTURE` (a year)
+/// only when the `Instant` sum overflows. `Duration::MAX` there would arm a
+/// deadline centuries out rather than switch it off, so it gains nothing;
+/// this spells out a year explicitly instead.
 ///
 /// `body_timeout` does not use it: since 0.7.3 `armature-h1` treats a body
 /// deadline whose `Instant` would overflow as none at all, and
