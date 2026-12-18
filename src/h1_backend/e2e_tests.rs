@@ -2075,6 +2075,26 @@ async fn transport_rejections_carry_the_path_scoped_cors_policy() {
         // 6: a dispatched response to the disallowed origin, for comparison.
         b"GET /graphql HTTP/1.1\r\nHost: a\r\nOrigin: https://evil.example\r\n\
           Connection: close\r\n\r\n",
+        // 7: an absolute-form target, declared over the cap. The framework
+        //    resolves the policy on the target as received, which is not an
+        //    origin-form path under any scope, so a rejection must too.
+        b"POST http://a/oauth/token HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
+        // 8: the framework's own answer to the same target, for comparison.
+        b"GET http://a/oauth/token HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        // 9: a framing 400 under the scope: Content-Length with
+        //    Transfer-Encoding.
+        b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\
+          Transfer-Encoding: chunked\r\n\r\n",
+        // 10: a framing 400 under the scope: two Host fields.
+        b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nHost: b\r\nContent-Length: 0\r\n\r\n",
+        // 11: an escaped unreserved character, canonicalized into the scope.
+        b"POST /%6Fauth/token HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
+        // 12: a query does not move a request out of the scope.
+        b"POST /oauth/token?x=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
+        // 13: an authority that disagrees with `Host`: a framing 400 on this
+        //     transport, shaped like the rest (on the global policy, the
+        //     target being absolute-form).
+        b"POST http://b/oauth/token HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
     ];
     let responses = with_server_config(state, &pipeline, |addr| async move {
         let mut out = Vec::new();
@@ -2109,9 +2129,16 @@ async fn transport_rejections_carry_the_path_scoped_cors_policy() {
     expect(4, "503", APP, true);
     expect(5, "501", "*", false);
     expect(6, "200", APP, true);
+    expect(7, "413", APP, true);
+    expect(8, "400", APP, true);
+    expect(9, "400", "*", false);
+    expect(10, "400", "*", false);
+    expect(11, "413", "*", false);
+    expect(12, "413", "*", false);
+    expect(13, "400", APP, true);
 
     // The framework's error envelope, not a bare status line.
-    for (i, response) in responses[..6].iter().enumerate() {
+    for (i, response) in responses.iter().enumerate().filter(|(i, _)| *i != 6) {
         assert!(
             header_values(response, "content-type")
                 .iter()
@@ -2132,4 +2159,38 @@ async fn transport_rejections_carry_the_path_scoped_cors_policy() {
         header_values(&responses[6], "access-control-allow-origin"),
     );
     assert!(!responses[2].contains("evil.example"), "{:?}", responses[2]);
+}
+
+/// With no CORS configured, a transport rejection is still given the error
+/// envelope, and no `Access-Control-*` field at all.
+#[tokio::test]
+async fn transport_rejections_without_cors_get_the_envelope_only() {
+    let mut router = Router::new();
+    router.add_route(Route::new(HttpMethod::POST, "/oauth/token", echo));
+    let state = crate::Application::new(crate::Container::new(), router)
+        .with_max_body_size(16)
+        .serve_state();
+
+    let response = with_server(state, |addr| async move {
+        roundtrip(
+            addr,
+            b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nOrigin: https://x.example\r\n\
+              Content-Length: 100\r\n\r\n",
+        )
+        .await
+    })
+    .await;
+
+    assert!(response.starts_with("HTTP/1.1 413"), "{response:?}");
+    assert!(
+        !response.to_ascii_lowercase().contains("access-control-"),
+        "{response:?}"
+    );
+    assert!(
+        header_values(&response, "content-type")
+            .iter()
+            .any(|v| v.starts_with("application/json")),
+        "{response:?}"
+    );
+    assert!(response.contains("\"status\":413"), "{response:?}");
 }

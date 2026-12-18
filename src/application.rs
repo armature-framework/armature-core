@@ -798,19 +798,26 @@ impl Application {
     ///
     /// That includes the answers the default `h1-backend` transport
     /// (`armature-h1`) gives on its own once it has parsed the request head:
-    /// a framing rejection (`400`; `413` for a declared `Content-Length` over
-    /// the body cap; `501` for a transfer coding it cannot decode), the `408`
-    /// for a request body still incomplete at its body deadline, and the `503`
-    /// for a handler past [`PipelineConfig::request_timeout`]. Each carries the
-    /// policy of its path, resolved on the canonical path as for a dispatched
-    /// response, and the framework's JSON error envelope. What is refused
-    /// before there is a parsed head to resolve a path from stays bare under
-    /// any policy, `with_cors` included: on HTTP/1.1 a request line or header
-    /// section that does not parse (`400`), a target or head too large (`414`,
-    /// `431`), an unsupported version (`505`) or a head not received in time
-    /// (`408`); with the `armature-h1` `hyper-backend`, the framing faults
-    /// hyper refuses during head parsing; a malformed authority; and HTTP/3
-    /// early data told to wait.
+    /// a framing rejection (`400`, among them an invalid or mismatched `Host`;
+    /// `413` for a declared `Content-Length` over the body cap; `501` for a
+    /// transfer coding it cannot decode) and the `503` for a handler past
+    /// [`PipelineConfig::request_timeout`]. Each carries the policy of its
+    /// path, resolved on the request target exactly as for a dispatched
+    /// response, and the framework's JSON error envelope. (`armature-h1`'s own
+    /// body-deadline `408` would be shaped the same way, but this framework
+    /// switches that deadline off: the `408`s a client sees come from the
+    /// [`BodyReadPolicy`], which the framework answers
+    /// itself and always decorated.)
+    ///
+    /// What is refused before there is a parsed head to resolve a path from
+    /// stays bare under any policy, `with_cors` included: on HTTP/1.1 a request
+    /// line or header section that does not parse (`400`), a target or head
+    /// too large (`414`, `431`), an unsupported version (`505`) or a head not
+    /// received in time (`408`); with the `armature-h1` `hyper-backend`, the
+    /// framing faults hyper refuses during head parsing. So do a malformed
+    /// authority on the hyper HTTP/1.1, HTTP/2 and HTTP/3 paths (on the default
+    /// `h1-backend` it is the framing `400` above, and shaped) and HTTP/3 early
+    /// data told to wait.
     ///
     /// An empty `prefixes` adds nothing.
     ///
@@ -3770,10 +3777,10 @@ pub(crate) async fn dispatch_via_h1(
 /// and the CORS policy of the request's path.
 ///
 /// `armature-h1` answers some requests without calling the service — a
-/// framing rejection (`400`, `413` for a declared `Content-Length` over the
-/// cap, `501` for a transfer coding it cannot decode), the `408` for a body
-/// still incomplete at its `body_timeout`, and the `503` for a handler past
-/// `handler_timeout` — and offers each to
+/// framing rejection (`400`, including an invalid or mismatched `Host`; `413`
+/// for a declared `Content-Length` over the cap; `501` for a transfer coding
+/// it cannot decode), the `503` for a handler past `handler_timeout`, and the
+/// `408` for a body still incomplete at its `body_timeout` — and offers each to
 /// [`H1Service::reject`](armature_h1::H1Service::reject) first. Bare, they
 /// carry no `Access-Control-Allow-Origin`, and a browser reports a refused
 /// cross-origin request as a network error the page cannot tell from an
@@ -3782,8 +3789,18 @@ pub(crate) async fn dispatch_via_h1(
 /// [`to_h1_response`](crate::h1_backend::bridge::to_h1_response) with the
 /// policy [`ServeState::cors_for`] resolves for the request's canonical path
 /// — or for the path as sent when it has no canonical spelling, as for the
-/// `400` [`admit`] answers then. The request's `Origin` is not consulted,
-/// exactly as on a dispatched response.
+/// `400` [`admit`] answers then. The path is taken from the target as
+/// received, query excluded, as `request_from_head` and [`admit`] take it —
+/// not from `Head::path`, which drops an absolute-form target's scheme and
+/// authority and would resolve such a request on a different path than the
+/// framework does. The request's `Origin` is not consulted, exactly as on a
+/// dispatched response.
+///
+/// The `408` arm is defensive: the framework sets `armature-h1`'s
+/// `body_timeout` to `Duration::MAX`, which never fires (see
+/// `h1_backend::serve`); the body-timeout `408`s clients see come from the
+/// [`BodyReadPolicy`] in [`dispatch_via_h1`] and were
+/// always decorated.
 ///
 /// The transport keeps the status, the `Connection: close` and the framing
 /// whatever this returns; see `armature-h1`'s documentation of `reject`.
@@ -3798,7 +3815,13 @@ pub(crate) fn reject_via_h1(
 ) -> armature_h1::Response {
     use crate::h1_backend::bridge::to_h1_response;
 
-    let raw = head.path();
+    // The target as received, query excluded — what `request_from_head` puts
+    // in `HttpRequest::path` and `admit` canonicalizes — not `Head::path`,
+    // which drops an absolute-form target's scheme and authority. Resolving on
+    // that would give a rejection the policy of a path the framework itself
+    // never resolves the same request on.
+    let target = head.target().as_str();
+    let raw = target.split_once('?').map_or(target, |(path, _)| path);
     let path = crate::routing::canonicalize_path(raw).unwrap_or(std::borrow::Cow::Borrowed(raw));
     let response = match status {
         413 => payload_too_large_response(),
