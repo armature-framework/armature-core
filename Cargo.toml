@@ -1,13 +1,13 @@
 [package]
 name = "armature-core"
-version = "0.14.1"
+version = "0.14.2"
 edition = "2024"
 rust-version = "1.100"
 autobenches = false  # Disable auto-discovery, use explicit [[bench]] only
 authors = ["Joseph Quinn <quinn.josephr@proton.me>"]
 license = "Apache-2.0"
-repository = "https://github.com/quinnjr/armature-core"
-homepage = "https://quinnjr.github.io/armature"
+repository = "https://github.com/armature-framework/armature-core"
+homepage = "https://armature-framework.github.io/armature"
 description = "High-performance async HTTP framework core - routing, handlers, middleware"
 keywords = ["http", "async", "web", "framework"]
 categories = ["web-programming::http-server", "asynchronous"]
@@ -25,7 +25,7 @@ matchit = "0.9"  # High-performance router (same as Axum)
 # parallel set, and — under the default `h1-backend` feature — serves HTTP/1.1
 # through it rather than through hyper. The `tls` feature is what lets the
 # HTTPS listeners hand it a rustls config; hyper still serves HTTP/2.
-armature-h1 = { version = "0.7.2", features = ["tls"] }
+armature-h1 = { version = "0.7.3", features = ["tls"] }
 tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "signal"] }
 # Server-side only: the HTTP client is a test concern (see [dev-dependencies]),
 # and compiling it into the library only widens what every server ships.
@@ -44,7 +44,7 @@ httparse = "1.10"
 memchr = "2.8"  # SIMD-optimized byte search
 
 # Optional SIMD JSON - significantly faster on x86_64 with AVX2
-simd-json = { version = "0.18", optional = true }
+simd-json = { version = "0.19", optional = true }
 
 # Arena allocator for per-request batch allocations
 bumpalo = { version = "3.20", features = ["collections"] }
@@ -71,7 +71,7 @@ regex = "1.13"
 parking_lot = "0.12"
 
 # Bounded caches
-lru = "0.18"
+lru = "0.19"
 
 # Hot Module Reload (HMR)
 notify = "8.2"

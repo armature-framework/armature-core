@@ -1939,3 +1939,258 @@ async fn global_middleware_reaches_the_wire_on_both_adapters() {
         assert_eq!(header_count(&response, "x-tagged"), 1, "{response:?}");
     }
 }
+
+/// Path-scoped CORS (`Application::with_cors_for_paths`) over the
+/// `armature-h1` transport: the preflight, a routed response, a handler error,
+/// a streamed over-cap body and the fail-closed 500 each carry the policy of
+/// the path they answer, and the global policy holds outside the scope.
+#[tokio::test]
+async fn path_scoped_cors_reaches_every_h1_response() {
+    async fn fail(_req: HttpRequest) -> Result<HttpResponse, Error> {
+        Err(Error::BadRequest("nope".to_string()))
+    }
+    async fn unemittable(_req: HttpRequest) -> Result<HttpResponse, Error> {
+        let mut response = HttpResponse::ok();
+        response
+            .headers
+            .insert("X Bad".to_string(), "fine".to_string());
+        Ok(response)
+    }
+    let mut router = Router::new();
+    router.add_route(Route::new(HttpMethod::GET, "/oauth/echo", echo));
+    router.add_route(Route::new(HttpMethod::POST, "/oauth/echo", echo));
+    router.add_route(Route::new(HttpMethod::GET, "/oauth/fail", fail));
+    router.add_route(Route::new(HttpMethod::GET, "/oauth/bad", unemittable));
+    router.add_route(Route::new(HttpMethod::GET, "/echo", echo));
+    let state = crate::Application::new(crate::Container::new(), router)
+        .with_cors(crate::CorsConfig::new("https://app.example").with_credentials())
+        .with_cors_for_paths(["/oauth"], crate::CorsConfig::new("*"))
+        .with_max_body_size(16)
+        .serve_state();
+
+    let responses = with_server(state, |addr| async move {
+        let mut out = Vec::new();
+        for request in [
+            &b"OPTIONS /oauth/echo HTTP/1.1\r\nHost: a\r\nOrigin: https://x.example\r\n\
+               Access-Control-Request-Method: POST\r\nConnection: close\r\n\r\n"[..],
+            b"GET /oauth/echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            b"GET /oauth/fail HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            b"GET /oauth/bad HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            b"POST /oauth/echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\
+              Connection: close\r\n\r\n20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n",
+            b"GET /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        ] {
+            out.push(roundtrip(addr, request).await);
+        }
+        out
+    })
+    .await;
+
+    let acao = |response: &str| {
+        let head = response.split("\r\n\r\n").next().unwrap_or(response);
+        head.lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("access-control-allow-origin"))
+            .map(|(_, v)| v.trim().to_string())
+            .collect::<Vec<_>>()
+    };
+    for (response, status) in responses[..5]
+        .iter()
+        .zip(["204", "200", "400", "500", "413"])
+    {
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response:?}"
+        );
+        assert_eq!(acao(response), vec!["*"], "{response:?}");
+        assert_eq!(
+            header_count(response, "access-control-allow-credentials"),
+            0,
+            "{response:?}"
+        );
+    }
+    assert!(
+        responses[5].starts_with("HTTP/1.1 200"),
+        "{:?}",
+        responses[5]
+    );
+    assert_eq!(acao(&responses[5]), vec!["https://app.example"]);
+    assert_eq!(
+        header_count(&responses[5], "access-control-allow-credentials"),
+        1
+    );
+}
+
+/// Every value of the field `name` in a raw response's head.
+fn header_values(response: &str, name: &str) -> Vec<String> {
+    let head = response.split("\r\n\r\n").next().unwrap_or(response);
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_string())
+        .collect()
+}
+
+/// The answers `armature-h1` gives itself — a declared body over the cap
+/// (`413`), a transfer coding it cannot decode (`501`), a handler past
+/// `request_timeout` (`503`) — reach the application's `reject` hook, which
+/// gives them the framework's error envelope and the CORS policy of the path
+/// they answer, resolved exactly as for a dispatched response: the scoped
+/// policy under its prefix (on the canonical path), the global one elsewhere.
+/// Without CORS a browser reports each of them as a network error.
+#[tokio::test]
+async fn transport_rejections_carry_the_path_scoped_cors_policy() {
+    const APP: &str = "https://app.example";
+    let mut router = Router::new();
+    router.add_route(Route::new(HttpMethod::POST, "/oauth/token", echo));
+    router.add_route(Route::new(HttpMethod::POST, "/graphql", echo));
+    router.add_route(Route::new(HttpMethod::GET, "/graphql", echo));
+    router.add_route(Route::new(HttpMethod::GET, "/oauth/slow", never_answers));
+    router.add_route(Route::new(HttpMethod::GET, "/slow", never_answers));
+    let state = crate::Application::new(crate::Container::new(), router)
+        .with_cors(crate::CorsConfig::new(APP).with_credentials())
+        .with_cors_for_paths(["/oauth"], crate::CorsConfig::new("*"))
+        .with_max_body_size(16)
+        .serve_state();
+    let pipeline = PipelineConfig {
+        request_timeout: Some(Duration::from_millis(200)),
+        ..PipelineConfig::default()
+    };
+
+    let requests: Vec<&'static [u8]> = vec![
+        // 0: declared over the cap, under the scope.
+        b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nOrigin: https://other.example\r\n\
+          Content-Length: 100\r\n\r\n",
+        // 1: the same, spelled non-canonically: resolved on the canonical path.
+        b"POST //oauth//token HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
+        // 2: declared over the cap, outside the scope, from a disallowed origin.
+        b"POST /graphql HTTP/1.1\r\nHost: a\r\nOrigin: https://evil.example\r\n\
+          Content-Length: 100\r\n\r\n",
+        // 3: a handler past the deadline, under the scope, no Origin at all.
+        b"GET /oauth/slow HTTP/1.1\r\nHost: a\r\n\r\n",
+        // 4: the same outside the scope.
+        b"GET /slow HTTP/1.1\r\nHost: a\r\n\r\n",
+        // 5: a transfer coding the transport cannot decode, under the scope.
+        b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+        // 6: a dispatched response to the disallowed origin, for comparison.
+        b"GET /graphql HTTP/1.1\r\nHost: a\r\nOrigin: https://evil.example\r\n\
+          Connection: close\r\n\r\n",
+        // 7: an absolute-form target, declared over the cap. The framework
+        //    resolves the policy on the target as received, which is not an
+        //    origin-form path under any scope, so a rejection must too.
+        b"POST http://a/oauth/token HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
+        // 8: the framework's own answer to the same target, for comparison.
+        b"GET http://a/oauth/token HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        // 9: a framing 400 under the scope: Content-Length with
+        //    Transfer-Encoding.
+        b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\
+          Transfer-Encoding: chunked\r\n\r\n",
+        // 10: a framing 400 under the scope: two Host fields.
+        b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nHost: b\r\nContent-Length: 0\r\n\r\n",
+        // 11: an escaped unreserved character, canonicalized into the scope.
+        b"POST /%6Fauth/token HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
+        // 12: a query does not move a request out of the scope.
+        b"POST /oauth/token?x=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
+        // 13: an authority that disagrees with `Host`: a framing 400 on this
+        //     transport, shaped like the rest (on the global policy, the
+        //     target being absolute-form).
+        b"POST http://b/oauth/token HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
+    ];
+    let responses = with_server_config(state, &pipeline, |addr| async move {
+        let mut out = Vec::new();
+        for request in requests {
+            out.push(roundtrip(addr, request).await);
+        }
+        out
+    })
+    .await;
+
+    let expect = |i: usize, status: &str, origin: &str, credentials: bool| {
+        let response = &responses[i];
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "#{i}: {response:?}"
+        );
+        assert_eq!(
+            header_values(response, "access-control-allow-origin"),
+            vec![origin.to_string()],
+            "#{i}: {response:?}"
+        );
+        assert_eq!(
+            header_count(response, "access-control-allow-credentials"),
+            usize::from(credentials),
+            "#{i}: {response:?}"
+        );
+    };
+    expect(0, "413", "*", false);
+    expect(1, "413", "*", false);
+    expect(2, "413", APP, true);
+    expect(3, "503", "*", false);
+    expect(4, "503", APP, true);
+    expect(5, "501", "*", false);
+    expect(6, "200", APP, true);
+    expect(7, "413", APP, true);
+    expect(8, "400", APP, true);
+    expect(9, "400", "*", false);
+    expect(10, "400", "*", false);
+    expect(11, "413", "*", false);
+    expect(12, "413", "*", false);
+    expect(13, "400", APP, true);
+
+    // The framework's error envelope, not a bare status line.
+    for (i, response) in responses.iter().enumerate().filter(|(i, _)| *i != 6) {
+        assert!(
+            header_values(response, "content-type")
+                .iter()
+                .any(|v| v.starts_with("application/json")),
+            "#{i}: {response:?}"
+        );
+        let status = &response[9..12];
+        assert!(
+            response.contains(&format!("\"status\":{status}")),
+            "#{i}: the envelope names its status: {response:?}"
+        );
+    }
+
+    // A disallowed origin is answered on a rejection exactly as on a
+    // dispatched response: the configured origin, never the caller's echoed.
+    assert_eq!(
+        header_values(&responses[2], "access-control-allow-origin"),
+        header_values(&responses[6], "access-control-allow-origin"),
+    );
+    assert!(!responses[2].contains("evil.example"), "{:?}", responses[2]);
+}
+
+/// With no CORS configured, a transport rejection is still given the error
+/// envelope, and no `Access-Control-*` field at all.
+#[tokio::test]
+async fn transport_rejections_without_cors_get_the_envelope_only() {
+    let mut router = Router::new();
+    router.add_route(Route::new(HttpMethod::POST, "/oauth/token", echo));
+    let state = crate::Application::new(crate::Container::new(), router)
+        .with_max_body_size(16)
+        .serve_state();
+
+    let response = with_server(state, |addr| async move {
+        roundtrip(
+            addr,
+            b"POST /oauth/token HTTP/1.1\r\nHost: a\r\nOrigin: https://x.example\r\n\
+              Content-Length: 100\r\n\r\n",
+        )
+        .await
+    })
+    .await;
+
+    assert!(response.starts_with("HTTP/1.1 413"), "{response:?}");
+    assert!(
+        !response.to_ascii_lowercase().contains("access-control-"),
+        "{response:?}"
+    );
+    assert!(
+        header_values(&response, "content-type")
+            .iter()
+            .any(|v| v.starts_with("application/json")),
+        "{response:?}"
+    );
+    assert!(response.contains("\"status\":413"), "{response:?}");
+}
