@@ -74,7 +74,7 @@ parking_lot = "0.13"
 lru = "0.19"
 
 # Hot Module Reload (HMR)
-notify = "8.2"
+notify = "9.0"
 
 # Logging
 tracing = "0.1"
