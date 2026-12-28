@@ -97,7 +97,7 @@ rcgen = { version = "0.14", optional = true, default-features = false, features 
 # Server endpoint only: quinn's default `platform-verifier` is client-side
 # OS trust-store code this crate never uses.
 quinn = { version = "0.11", optional = true, default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
-h3 = { version = "0.0.8", optional = true }
+h3 = { version = "0.0.9", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 
 # Unix system calls (Linux, macOS, BSD)
