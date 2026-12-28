@@ -363,9 +363,9 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dependency-injector"
-version = "2.1.0"
+version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d35b16de9227b20f4797c5679b8804dad6d3e066224538cb9672b428d26d12d"
+checksum = "bf895e89cfa727c615b1a74caf37a09b4dd13bb98fb0d367d14dac8d0ae04225"
 dependencies = [
  "ahash",
  "dashmap",
