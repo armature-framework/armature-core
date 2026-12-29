@@ -13,6 +13,7 @@ Changes at or before `0.6.0` are recorded in the workspace
 ### Changed
 
 - Requires `parking_lot` 0.13 (was `0.12`), which wants Rust 1.95 or newer.
+- Requires `notify` 9, and `h3` 0.0.9 with `h3-quinn` 0.0.12 under `http3`.
 
 ## [0.14.2] - 2026-12-17
 
