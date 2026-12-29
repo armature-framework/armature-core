@@ -74,7 +74,7 @@ parking_lot = "0.13"
 lru = "0.19"
 
 # Hot Module Reload (HMR)
-notify = "8.2"
+notify = "9.0"
 
 # Logging
 tracing = "0.1"
@@ -97,8 +97,8 @@ rcgen = { version = "0.14", optional = true, default-features = false, features 
 # Server endpoint only: quinn's default `platform-verifier` is client-side
 # OS trust-store code this crate never uses.
 quinn = { version = "0.11", optional = true, default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
-h3 = { version = "0.0.8", optional = true }
-h3-quinn = { version = "0.0.10", optional = true }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 
 # Unix system calls (Linux, macOS, BSD)
 [target.'cfg(unix)'.dependencies]
