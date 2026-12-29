@@ -1,6 +1,6 @@
 [package]
 name = "armature-core"
-version = "0.14.2"
+version = "0.14.3"
 edition = "2024"
 rust-version = "1.100"
 autobenches = false  # Disable auto-discovery, use explicit [[bench]] only
@@ -68,13 +68,13 @@ tokio-stream = "0.1"
 regex = "1.13"
 
 # Resilience patterns
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Bounded caches
 lru = "0.19"
 
 # Hot Module Reload (HMR)
-notify = "8.2"
+notify = "9.0"
 
 # Logging
 tracing = "0.1"
@@ -97,8 +97,8 @@ rcgen = { version = "0.14", optional = true, default-features = false, features 
 # Server endpoint only: quinn's default `platform-verifier` is client-side
 # OS trust-store code this crate never uses.
 quinn = { version = "0.11", optional = true, default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
-h3 = { version = "0.0.8", optional = true }
-h3-quinn = { version = "0.0.10", optional = true }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 
 # Unix system calls (Linux, macOS, BSD)
 [target.'cfg(unix)'.dependencies]

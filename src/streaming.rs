@@ -883,536 +883,6 @@ impl StreamingResponse {
 }
 
 // ============================================================================
-// Tests
-// ============================================================================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stream_chunk_debug_prints_length_only() {
-        let out = format!(
-            "{:?}",
-            StreamChunk::Bytes(Bytes::from_static(b"token=s3cret"))
-        );
-        assert_eq!(out, "Bytes(<12 bytes>)");
-    }
-    use futures_util::StreamExt;
-
-    #[test]
-    fn test_backpressure_concurrent_acks_do_not_underflow() {
-        // Regression test: concurrent over-acks used to double-subtract and
-        // wrap buffer_level to ~usize::MAX, pausing the controller forever.
-        let controller = Arc::new(BackpressureController::new(BackpressureConfig::default()));
-        controller.record_send(100);
-
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let c = Arc::clone(&controller);
-                std::thread::spawn(move || {
-                    for _ in 0..1000 {
-                        c.record_ack(64);
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-
-        assert_eq!(controller.buffer_level(), 0);
-        assert!(!controller.is_paused());
-    }
-
-    #[tokio::test]
-    async fn test_backpressure_wait_if_paused_resumes() {
-        let config = BackpressureConfig::new()
-            .high_watermark(10)
-            .low_watermark(2);
-        let controller = Arc::new(BackpressureController::new(config));
-
-        // Exceed high watermark to pause
-        controller.record_send(20);
-        assert!(controller.is_paused());
-
-        let waiter = {
-            let c = Arc::clone(&controller);
-            tokio::spawn(async move {
-                c.wait_if_paused().await;
-            })
-        };
-
-        // Ack below low watermark to resume; the waiter must wake up
-        tokio::task::yield_now().await;
-        controller.record_ack(20);
-
-        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
-            .await
-            .expect("wait_if_paused should resume after ack")
-            .unwrap();
-        assert!(!controller.is_paused());
-    }
-
-    #[tokio::test]
-    async fn zero_buffer_size_is_clamped_not_a_panic() {
-        let (mut stream, sender) = ByteStream::with_buffer_size(0);
-        let (_json, _json_sender) = JsonStream::with_buffer_size(0);
-        let (_text, _text_sender) = TextStream::with_buffer_size(0);
-        tokio::spawn(async move {
-            sender.send(b"x".to_vec()).await.unwrap();
-            sender.close().await;
-        });
-        assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"x");
-    }
-
-    #[tokio::test]
-    async fn send_raw_rejects_interior_line_breaks() {
-        let (mut stream, sender) = JsonStream::new();
-        assert!(
-            sender
-                .send_raw("{\"a\":1}\n{\"admin\":true}")
-                .await
-                .is_err()
-        );
-        assert!(sender.send_raw("{\"a\":\r1}").await.is_err());
-        // A trailing newline is just whitespace and still accepted.
-        sender.send_raw("{\"a\":1}\n").await.unwrap();
-        sender.close().await;
-        assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"{\"a\":1}\n");
-        assert!(stream.next().await.is_none());
-        assert_eq!(sender.items_sent(), 1);
-    }
-
-    /// A raw record must be exactly one JSON value: two values on one line
-    /// (`{..} {..}`), trailing garbage, or non-JSON would be read by a
-    /// consumer as something other than the one record the caller meant.
-    #[tokio::test]
-    async fn send_raw_rejects_anything_but_one_json_value() {
-        let (mut stream, sender) = JsonStream::new();
-        for bad in [
-            "{\"a\":1} {\"admin\":true}",
-            "{\"a\":1}garbage",
-            "not json",
-            "{\"a\":",
-            "",
-        ] {
-            assert!(sender.send_raw(bad).await.is_err(), "{bad:?}");
-        }
-        sender.send_raw(" [1, \"two\"] ").await.unwrap();
-        sender.close().await;
-        assert_eq!(
-            &stream.next().await.unwrap().unwrap()[..],
-            b"[1, \"two\"]\n"
-        );
-        assert!(stream.next().await.is_none());
-        assert_eq!(sender.items_sent(), 1);
-    }
-
-    #[tokio::test]
-    async fn send_line_rejects_interior_line_breaks() {
-        let (mut stream, sender) = TextStream::new();
-        assert!(sender.send_line("ok\nINJECTED").await.is_err());
-        assert!(sender.send_line("ok\rINJECTED").await.is_err());
-        sender.send_line("fine").await.unwrap();
-        sender.close().await;
-        assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"fine\n");
-        assert!(stream.next().await.is_none());
-        assert_eq!(sender.lines_sent(), 1);
-    }
-
-    /// U+2028/U+2029/U+0085 are line breaks to some splitters (JavaScript,
-    /// Unicode-aware `lines()`), so an NDJSON record carrying them raw can be
-    /// split in two. They are escaped, which is the same JSON value.
-    #[tokio::test]
-    async fn ndjson_escapes_unicode_line_separators() {
-        let (mut stream, sender) = JsonStream::new();
-        let tricky = "a\u{2028}b\u{2029}c\u{0085}d";
-        sender.send_json(&tricky).await.unwrap();
-        sender
-            .send_raw(&format!("{{\"k\":\"{tricky}\"}}"))
-            .await
-            .unwrap();
-        sender.close().await;
-
-        let first = stream.next().await.unwrap().unwrap();
-        let first = std::str::from_utf8(&first).unwrap();
-        assert_eq!(first, "\"a\\u2028b\\u2029c\\u0085d\"\n");
-        assert_eq!(serde_json::from_str::<String>(first).unwrap(), tricky);
-
-        let second = stream.next().await.unwrap().unwrap();
-        let second = std::str::from_utf8(&second).unwrap();
-        assert_eq!(second, "{\"k\":\"a\\u2028b\\u2029c\\u0085d\"}\n");
-        let v: serde_json::Value = serde_json::from_str(second).unwrap();
-        assert_eq!(v["k"], tricky);
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_byte_stream() {
-        let (mut stream, sender) = ByteStream::new();
-
-        tokio::spawn(async move {
-            sender.send(b"hello".to_vec()).await.unwrap();
-            sender.send(b" world".to_vec()).await.unwrap();
-            sender.close().await;
-        });
-
-        let mut result = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            result.extend_from_slice(&chunk.unwrap());
-        }
-
-        assert_eq!(result, b"hello world");
-    }
-
-    #[tokio::test]
-    async fn test_json_stream() {
-        let (mut stream, sender) = JsonStream::new();
-
-        #[derive(Serialize)]
-        struct Item {
-            id: u64,
-        }
-
-        tokio::spawn(async move {
-            sender.send_json(&Item { id: 1 }).await.unwrap();
-            sender.send_json(&Item { id: 2 }).await.unwrap();
-            sender.close().await;
-        });
-
-        let mut result = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            result.extend_from_slice(&chunk.unwrap());
-        }
-
-        let result_str = String::from_utf8(result).unwrap();
-        assert!(result_str.contains("{\"id\":1}"));
-        assert!(result_str.contains("{\"id\":2}"));
-    }
-
-    #[tokio::test]
-    async fn test_text_stream() {
-        let (mut stream, sender) = TextStream::new();
-
-        tokio::spawn(async move {
-            sender.send_line("line 1").await.unwrap();
-            sender.send_line("line 2").await.unwrap();
-            sender.close().await;
-        });
-
-        let mut result = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            result.extend_from_slice(&chunk.unwrap());
-        }
-
-        let result_str = String::from_utf8(result).unwrap();
-        assert_eq!(result_str, "line 1\nline 2\n");
-    }
-
-    #[tokio::test]
-    async fn test_streaming_response() {
-        let (stream, sender) = ByteStream::new();
-
-        tokio::spawn(async move {
-            sender.send(b"test data".to_vec()).await.unwrap();
-            sender.close().await;
-        });
-
-        let response = StreamingResponse::new(stream)
-            .status(200)
-            .content_type("text/plain")
-            .no_cache();
-
-        assert_eq!(response.status, 200);
-        assert_eq!(
-            response.headers.get("Content-Type"),
-            Some(&"text/plain".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn test_stream_iter() {
-        let items = vec![1, 2, 3];
-        let (mut stream, _) = stream_iter(items.into_iter(), |i| format!("{}", i).into_bytes());
-
-        let mut result = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            result.extend_from_slice(&chunk.unwrap());
-        }
-
-        assert_eq!(String::from_utf8(result).unwrap(), "123");
-    }
-
-    #[tokio::test]
-    async fn test_bytes_sent_tracking() {
-        let (stream, sender) = ByteStream::new();
-
-        sender.send(b"hello".to_vec()).await.unwrap();
-        assert_eq!(sender.bytes_sent(), 5);
-
-        sender.send(b" world".to_vec()).await.unwrap();
-        assert_eq!(sender.bytes_sent(), 11);
-
-        // Keep stream alive until we're done
-        drop(stream);
-    }
-
-    #[tokio::test]
-    async fn test_json_items_sent_tracking() {
-        let (stream, sender) = JsonStream::new();
-
-        #[derive(Serialize)]
-        struct Item {
-            id: u64,
-        }
-
-        sender.send_json(&Item { id: 1 }).await.unwrap();
-        assert_eq!(sender.items_sent(), 1);
-
-        sender.send_json(&Item { id: 2 }).await.unwrap();
-        assert_eq!(sender.items_sent(), 2);
-
-        // Keep stream alive until we're done
-        drop(stream);
-    }
-
-    #[tokio::test]
-    async fn test_streaming_response_into_buffered() {
-        let (stream, sender) = ByteStream::new();
-
-        tokio::spawn(async move {
-            sender.send(b"buffered".to_vec()).await.unwrap();
-            sender.close().await;
-        });
-
-        let response = StreamingResponse::new(stream)
-            .status(200)
-            .content_type("text/plain");
-
-        let buffered = response.into_buffered().await.unwrap();
-        assert_eq!(buffered.status, 200);
-        assert_eq!(buffered.body, Bytes::from_static(b"buffered"));
-    }
-
-    #[test]
-    fn test_stream_chunk_from() {
-        let from_vec: StreamChunk = vec![1, 2, 3].into();
-        assert!(matches!(from_vec, StreamChunk::Bytes(_)));
-
-        let from_string: StreamChunk = "hello".to_string().into();
-        assert!(matches!(from_string, StreamChunk::Bytes(_)));
-
-        let from_str: StreamChunk = "world".into();
-        assert!(matches!(from_str, StreamChunk::Bytes(_)));
-    }
-
-    // Advanced streaming tests
-
-    #[test]
-    fn test_backpressure_config() {
-        let config = BackpressureConfig::new()
-            .high_watermark(100)
-            .low_watermark(20)
-            .strategy(BackpressureStrategy::PauseResume);
-
-        assert_eq!(config.high_watermark, 100);
-        assert_eq!(config.low_watermark, 20);
-    }
-
-    #[test]
-    fn test_chunk_optimizer_default() {
-        let optimizer = ChunkOptimizer::default();
-        assert_eq!(optimizer.min_chunk, DEFAULT_MIN_CHUNK);
-        assert_eq!(optimizer.max_chunk, DEFAULT_MAX_CHUNK);
-    }
-
-    #[test]
-    fn test_chunk_optimizer_sizing() {
-        let optimizer = ChunkOptimizer::new(512, 8192);
-
-        assert_eq!(optimizer.optimal_chunk_size(100), 512); // Below min
-        assert_eq!(optimizer.optimal_chunk_size(1000), 1000); // In range
-        assert_eq!(optimizer.optimal_chunk_size(10000), 8192); // Above max
-    }
-
-    #[test]
-    fn test_streaming_stats() {
-        let stats = streaming_stats();
-        let _ = stats.streams_created();
-        let _ = stats.chunks_sent();
-        let _ = stats.bytes_sent();
-    }
-
-    #[tokio::test]
-    async fn test_streaming_body_builder() {
-        let (body, handle) = StreamingBodyBuilder::new()
-            .chunk_size(1024)
-            .build_with_sender();
-
-        tokio::spawn(async move {
-            handle.send(b"test data".to_vec()).await.ok();
-            handle.close().await;
-        });
-
-        let mut total = 0;
-        let mut body = body;
-        while let Some(chunk) = body.next().await {
-            total += chunk.unwrap().len();
-        }
-        assert_eq!(total, 9);
-    }
-
-    #[test]
-    fn test_rate_limiter() {
-        let limiter = StreamRateLimiter::new(1024); // 1KB/s
-        assert_eq!(limiter.bytes_per_sec, 1024);
-    }
-
-    // Advanced chunk optimization tests
-
-    #[test]
-    fn test_chunk_content_type_detection() {
-        assert_eq!(
-            ChunkContentType::from_mime("application/json"),
-            ChunkContentType::Json
-        );
-        assert_eq!(
-            ChunkContentType::from_mime("text/html"),
-            ChunkContentType::Html
-        );
-        assert_eq!(
-            ChunkContentType::from_mime("text/event-stream"),
-            ChunkContentType::RealTime
-        );
-        assert_eq!(
-            ChunkContentType::from_mime("video/mp4"),
-            ChunkContentType::Media
-        );
-        assert_eq!(
-            ChunkContentType::from_mime("application/octet-stream"),
-            ChunkContentType::Binary
-        );
-    }
-
-    #[test]
-    fn test_chunk_content_type_recommendations() {
-        let realtime = ChunkContentType::RealTime;
-        assert!(realtime.recommended_chunk_size() < CHUNK_SMALL);
-
-        let media = ChunkContentType::Media;
-        assert!(media.recommended_chunk_size() >= CHUNK_TCP_OPTIMAL);
-
-        let binary = ChunkContentType::Binary;
-        assert!(binary.recommended_chunk_size() >= CHUNK_LARGE);
-    }
-
-    #[test]
-    fn test_network_condition_from_rtt() {
-        assert_eq!(
-            NetworkCondition::from_rtt_ms(5),
-            NetworkCondition::Excellent
-        );
-        assert_eq!(NetworkCondition::from_rtt_ms(30), NetworkCondition::Good);
-        assert_eq!(NetworkCondition::from_rtt_ms(80), NetworkCondition::Fair);
-        assert_eq!(NetworkCondition::from_rtt_ms(300), NetworkCondition::Poor);
-        assert_eq!(
-            NetworkCondition::from_rtt_ms(1000),
-            NetworkCondition::Terrible
-        );
-    }
-
-    #[test]
-    fn test_network_condition_multipliers() {
-        assert!(NetworkCondition::Excellent.chunk_multiplier() > 1.0);
-        assert!((NetworkCondition::Good.chunk_multiplier() - 1.0).abs() < 0.01);
-        assert!(NetworkCondition::Poor.chunk_multiplier() < 1.0);
-    }
-
-    #[test]
-    fn test_adaptive_chunk_optimizer() {
-        let optimizer = AdaptiveChunkOptimizer::new(ChunkContentType::Json);
-
-        // Default conditions
-        let size = optimizer.optimal_size();
-        assert!(size >= optimizer.min_chunk);
-        assert!(size <= optimizer.max_chunk);
-    }
-
-    #[test]
-    fn test_adaptive_optimizer_rtt_adaptation() {
-        let optimizer = AdaptiveChunkOptimizer::new(ChunkContentType::Binary);
-
-        // Record poor network conditions
-        for _ in 0..5 {
-            optimizer.record_rtt(300);
-        }
-
-        let poor_size = optimizer.optimal_size();
-
-        // Record excellent conditions
-        for _ in 0..10 {
-            optimizer.record_rtt(5);
-        }
-
-        let good_size = optimizer.optimal_size();
-
-        // Good conditions should allow larger chunks
-        assert!(good_size >= poor_size);
-    }
-
-    #[test]
-    fn test_chunked_encoding_optimizer() {
-        let optimizer = ChunkedEncodingOptimizer::new();
-
-        // Small data - single chunk
-        let plan = optimizer.optimal_for_data(500);
-        assert_eq!(plan.num_chunks, 1);
-        assert_eq!(plan.chunk_size, 500);
-
-        // Data larger than max_chunk - multiple chunks
-        let large_data = optimizer.max_chunk * 3;
-        let plan = optimizer.optimal_for_data(large_data);
-        assert!(plan.num_chunks > 1);
-        assert!(plan.efficiency > 0.99);
-    }
-
-    #[test]
-    fn test_chunked_encoding_efficiency() {
-        // Small chunks have lower efficiency
-        let small_eff = ChunkedEncodingOptimizer::chunk_efficiency(100);
-        let large_eff = ChunkedEncodingOptimizer::chunk_efficiency(16384);
-
-        assert!(large_eff > small_eff);
-        assert!(large_eff > 0.99); // Large chunks very efficient
-    }
-
-    #[test]
-    fn test_chunked_encoding_create_chunks() {
-        let optimizer = ChunkedEncodingOptimizer::new().target_chunk(100);
-
-        let data = vec![0u8; 350];
-        let chunks = optimizer.create_chunks(&data);
-
-        // Should create multiple chunks
-        assert!(chunks.len() >= 3);
-
-        // Total size should match
-        let total: usize = chunks.iter().map(|c| c.len()).sum();
-        assert_eq!(total, 350);
-    }
-
-    #[test]
-    fn test_chunk_stats() {
-        let stats = chunk_stats();
-        let _ = stats.chunks_created();
-        let _ = stats.bytes_chunked();
-        let _ = stats.average_chunk_size();
-        let _ = stats.average_rtt();
-    }
-}
-
-// ============================================================================
 // Advanced Streaming Features
 // ============================================================================
 
@@ -2762,4 +2232,534 @@ static STREAMING_STATS: StreamingStats = StreamingStats {
 /// Get global streaming statistics.
 pub fn streaming_stats() -> &'static StreamingStats {
     &STREAMING_STATS
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_chunk_debug_prints_length_only() {
+        let out = format!(
+            "{:?}",
+            StreamChunk::Bytes(Bytes::from_static(b"token=s3cret"))
+        );
+        assert_eq!(out, "Bytes(<12 bytes>)");
+    }
+    use futures_util::StreamExt;
+
+    #[test]
+    fn test_backpressure_concurrent_acks_do_not_underflow() {
+        // Regression test: concurrent over-acks used to double-subtract and
+        // wrap buffer_level to ~usize::MAX, pausing the controller forever.
+        let controller = Arc::new(BackpressureController::new(BackpressureConfig::default()));
+        controller.record_send(100);
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let c = Arc::clone(&controller);
+                std::thread::spawn(move || {
+                    for _ in 0..1000 {
+                        c.record_ack(64);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(controller.buffer_level(), 0);
+        assert!(!controller.is_paused());
+    }
+
+    #[tokio::test]
+    async fn test_backpressure_wait_if_paused_resumes() {
+        let config = BackpressureConfig::new()
+            .high_watermark(10)
+            .low_watermark(2);
+        let controller = Arc::new(BackpressureController::new(config));
+
+        // Exceed high watermark to pause
+        controller.record_send(20);
+        assert!(controller.is_paused());
+
+        let waiter = {
+            let c = Arc::clone(&controller);
+            tokio::spawn(async move {
+                c.wait_if_paused().await;
+            })
+        };
+
+        // Ack below low watermark to resume; the waiter must wake up
+        tokio::task::yield_now().await;
+        controller.record_ack(20);
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("wait_if_paused should resume after ack")
+            .unwrap();
+        assert!(!controller.is_paused());
+    }
+
+    #[tokio::test]
+    async fn zero_buffer_size_is_clamped_not_a_panic() {
+        let (mut stream, sender) = ByteStream::with_buffer_size(0);
+        let (_json, _json_sender) = JsonStream::with_buffer_size(0);
+        let (_text, _text_sender) = TextStream::with_buffer_size(0);
+        tokio::spawn(async move {
+            sender.send(b"x".to_vec()).await.unwrap();
+            sender.close().await;
+        });
+        assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"x");
+    }
+
+    #[tokio::test]
+    async fn send_raw_rejects_interior_line_breaks() {
+        let (mut stream, sender) = JsonStream::new();
+        assert!(
+            sender
+                .send_raw("{\"a\":1}\n{\"admin\":true}")
+                .await
+                .is_err()
+        );
+        assert!(sender.send_raw("{\"a\":\r1}").await.is_err());
+        // A trailing newline is just whitespace and still accepted.
+        sender.send_raw("{\"a\":1}\n").await.unwrap();
+        sender.close().await;
+        assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"{\"a\":1}\n");
+        assert!(stream.next().await.is_none());
+        assert_eq!(sender.items_sent(), 1);
+    }
+
+    /// A raw record must be exactly one JSON value: two values on one line
+    /// (`{..} {..}`), trailing garbage, or non-JSON would be read by a
+    /// consumer as something other than the one record the caller meant.
+    #[tokio::test]
+    async fn send_raw_rejects_anything_but_one_json_value() {
+        let (mut stream, sender) = JsonStream::new();
+        for bad in [
+            "{\"a\":1} {\"admin\":true}",
+            "{\"a\":1}garbage",
+            "not json",
+            "{\"a\":",
+            "",
+        ] {
+            assert!(sender.send_raw(bad).await.is_err(), "{bad:?}");
+        }
+        sender.send_raw(" [1, \"two\"] ").await.unwrap();
+        sender.close().await;
+        assert_eq!(
+            &stream.next().await.unwrap().unwrap()[..],
+            b"[1, \"two\"]\n"
+        );
+        assert!(stream.next().await.is_none());
+        assert_eq!(sender.items_sent(), 1);
+    }
+
+    #[tokio::test]
+    async fn send_line_rejects_interior_line_breaks() {
+        let (mut stream, sender) = TextStream::new();
+        assert!(sender.send_line("ok\nINJECTED").await.is_err());
+        assert!(sender.send_line("ok\rINJECTED").await.is_err());
+        sender.send_line("fine").await.unwrap();
+        sender.close().await;
+        assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"fine\n");
+        assert!(stream.next().await.is_none());
+        assert_eq!(sender.lines_sent(), 1);
+    }
+
+    /// U+2028/U+2029/U+0085 are line breaks to some splitters (JavaScript,
+    /// Unicode-aware `lines()`), so an NDJSON record carrying them raw can be
+    /// split in two. They are escaped, which is the same JSON value.
+    #[tokio::test]
+    async fn ndjson_escapes_unicode_line_separators() {
+        let (mut stream, sender) = JsonStream::new();
+        let tricky = "a\u{2028}b\u{2029}c\u{0085}d";
+        sender.send_json(&tricky).await.unwrap();
+        sender
+            .send_raw(&format!("{{\"k\":\"{tricky}\"}}"))
+            .await
+            .unwrap();
+        sender.close().await;
+
+        let first = stream.next().await.unwrap().unwrap();
+        let first = std::str::from_utf8(&first).unwrap();
+        assert_eq!(first, "\"a\\u2028b\\u2029c\\u0085d\"\n");
+        assert_eq!(serde_json::from_str::<String>(first).unwrap(), tricky);
+
+        let second = stream.next().await.unwrap().unwrap();
+        let second = std::str::from_utf8(&second).unwrap();
+        assert_eq!(second, "{\"k\":\"a\\u2028b\\u2029c\\u0085d\"}\n");
+        let v: serde_json::Value = serde_json::from_str(second).unwrap();
+        assert_eq!(v["k"], tricky);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_byte_stream() {
+        let (mut stream, sender) = ByteStream::new();
+
+        tokio::spawn(async move {
+            sender.send(b"hello".to_vec()).await.unwrap();
+            sender.send(b" world".to_vec()).await.unwrap();
+            sender.close().await;
+        });
+
+        let mut result = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            result.extend_from_slice(&chunk.unwrap());
+        }
+
+        assert_eq!(result, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn test_json_stream() {
+        let (mut stream, sender) = JsonStream::new();
+
+        #[derive(Serialize)]
+        struct Item {
+            id: u64,
+        }
+
+        tokio::spawn(async move {
+            sender.send_json(&Item { id: 1 }).await.unwrap();
+            sender.send_json(&Item { id: 2 }).await.unwrap();
+            sender.close().await;
+        });
+
+        let mut result = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            result.extend_from_slice(&chunk.unwrap());
+        }
+
+        let result_str = String::from_utf8(result).unwrap();
+        assert!(result_str.contains("{\"id\":1}"));
+        assert!(result_str.contains("{\"id\":2}"));
+    }
+
+    #[tokio::test]
+    async fn test_text_stream() {
+        let (mut stream, sender) = TextStream::new();
+
+        tokio::spawn(async move {
+            sender.send_line("line 1").await.unwrap();
+            sender.send_line("line 2").await.unwrap();
+            sender.close().await;
+        });
+
+        let mut result = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            result.extend_from_slice(&chunk.unwrap());
+        }
+
+        let result_str = String::from_utf8(result).unwrap();
+        assert_eq!(result_str, "line 1\nline 2\n");
+    }
+
+    #[tokio::test]
+    async fn test_streaming_response() {
+        let (stream, sender) = ByteStream::new();
+
+        tokio::spawn(async move {
+            sender.send(b"test data".to_vec()).await.unwrap();
+            sender.close().await;
+        });
+
+        let response = StreamingResponse::new(stream)
+            .status(200)
+            .content_type("text/plain")
+            .no_cache();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.headers.get("Content-Type"),
+            Some(&"text/plain".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stream_iter() {
+        let items = vec![1, 2, 3];
+        let (mut stream, _) = stream_iter(items.into_iter(), |i| format!("{}", i).into_bytes());
+
+        let mut result = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            result.extend_from_slice(&chunk.unwrap());
+        }
+
+        assert_eq!(String::from_utf8(result).unwrap(), "123");
+    }
+
+    #[tokio::test]
+    async fn test_bytes_sent_tracking() {
+        let (stream, sender) = ByteStream::new();
+
+        sender.send(b"hello".to_vec()).await.unwrap();
+        assert_eq!(sender.bytes_sent(), 5);
+
+        sender.send(b" world".to_vec()).await.unwrap();
+        assert_eq!(sender.bytes_sent(), 11);
+
+        // Keep stream alive until we're done
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn test_json_items_sent_tracking() {
+        let (stream, sender) = JsonStream::new();
+
+        #[derive(Serialize)]
+        struct Item {
+            id: u64,
+        }
+
+        sender.send_json(&Item { id: 1 }).await.unwrap();
+        assert_eq!(sender.items_sent(), 1);
+
+        sender.send_json(&Item { id: 2 }).await.unwrap();
+        assert_eq!(sender.items_sent(), 2);
+
+        // Keep stream alive until we're done
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn test_streaming_response_into_buffered() {
+        let (stream, sender) = ByteStream::new();
+
+        tokio::spawn(async move {
+            sender.send(b"buffered".to_vec()).await.unwrap();
+            sender.close().await;
+        });
+
+        let response = StreamingResponse::new(stream)
+            .status(200)
+            .content_type("text/plain");
+
+        let buffered = response.into_buffered().await.unwrap();
+        assert_eq!(buffered.status, 200);
+        assert_eq!(buffered.body, Bytes::from_static(b"buffered"));
+    }
+
+    #[test]
+    fn test_stream_chunk_from() {
+        let from_vec: StreamChunk = vec![1, 2, 3].into();
+        assert!(matches!(from_vec, StreamChunk::Bytes(_)));
+
+        let from_string: StreamChunk = "hello".to_string().into();
+        assert!(matches!(from_string, StreamChunk::Bytes(_)));
+
+        let from_str: StreamChunk = "world".into();
+        assert!(matches!(from_str, StreamChunk::Bytes(_)));
+    }
+
+    // Advanced streaming tests
+
+    #[test]
+    fn test_backpressure_config() {
+        let config = BackpressureConfig::new()
+            .high_watermark(100)
+            .low_watermark(20)
+            .strategy(BackpressureStrategy::PauseResume);
+
+        assert_eq!(config.high_watermark, 100);
+        assert_eq!(config.low_watermark, 20);
+    }
+
+    #[test]
+    fn test_chunk_optimizer_default() {
+        let optimizer = ChunkOptimizer::default();
+        assert_eq!(optimizer.min_chunk, DEFAULT_MIN_CHUNK);
+        assert_eq!(optimizer.max_chunk, DEFAULT_MAX_CHUNK);
+    }
+
+    #[test]
+    fn test_chunk_optimizer_sizing() {
+        let optimizer = ChunkOptimizer::new(512, 8192);
+
+        assert_eq!(optimizer.optimal_chunk_size(100), 512); // Below min
+        assert_eq!(optimizer.optimal_chunk_size(1000), 1000); // In range
+        assert_eq!(optimizer.optimal_chunk_size(10000), 8192); // Above max
+    }
+
+    #[test]
+    fn test_streaming_stats() {
+        let stats = streaming_stats();
+        let _ = stats.streams_created();
+        let _ = stats.chunks_sent();
+        let _ = stats.bytes_sent();
+    }
+
+    #[tokio::test]
+    async fn test_streaming_body_builder() {
+        let (body, handle) = StreamingBodyBuilder::new()
+            .chunk_size(1024)
+            .build_with_sender();
+
+        tokio::spawn(async move {
+            handle.send(b"test data".to_vec()).await.ok();
+            handle.close().await;
+        });
+
+        let mut total = 0;
+        let mut body = body;
+        while let Some(chunk) = body.next().await {
+            total += chunk.unwrap().len();
+        }
+        assert_eq!(total, 9);
+    }
+
+    #[test]
+    fn test_rate_limiter() {
+        let limiter = StreamRateLimiter::new(1024); // 1KB/s
+        assert_eq!(limiter.bytes_per_sec, 1024);
+    }
+
+    // Advanced chunk optimization tests
+
+    #[test]
+    fn test_chunk_content_type_detection() {
+        assert_eq!(
+            ChunkContentType::from_mime("application/json"),
+            ChunkContentType::Json
+        );
+        assert_eq!(
+            ChunkContentType::from_mime("text/html"),
+            ChunkContentType::Html
+        );
+        assert_eq!(
+            ChunkContentType::from_mime("text/event-stream"),
+            ChunkContentType::RealTime
+        );
+        assert_eq!(
+            ChunkContentType::from_mime("video/mp4"),
+            ChunkContentType::Media
+        );
+        assert_eq!(
+            ChunkContentType::from_mime("application/octet-stream"),
+            ChunkContentType::Binary
+        );
+    }
+
+    #[test]
+    fn test_chunk_content_type_recommendations() {
+        let realtime = ChunkContentType::RealTime;
+        assert!(realtime.recommended_chunk_size() < CHUNK_SMALL);
+
+        let media = ChunkContentType::Media;
+        assert!(media.recommended_chunk_size() >= CHUNK_TCP_OPTIMAL);
+
+        let binary = ChunkContentType::Binary;
+        assert!(binary.recommended_chunk_size() >= CHUNK_LARGE);
+    }
+
+    #[test]
+    fn test_network_condition_from_rtt() {
+        assert_eq!(
+            NetworkCondition::from_rtt_ms(5),
+            NetworkCondition::Excellent
+        );
+        assert_eq!(NetworkCondition::from_rtt_ms(30), NetworkCondition::Good);
+        assert_eq!(NetworkCondition::from_rtt_ms(80), NetworkCondition::Fair);
+        assert_eq!(NetworkCondition::from_rtt_ms(300), NetworkCondition::Poor);
+        assert_eq!(
+            NetworkCondition::from_rtt_ms(1000),
+            NetworkCondition::Terrible
+        );
+    }
+
+    #[test]
+    fn test_network_condition_multipliers() {
+        assert!(NetworkCondition::Excellent.chunk_multiplier() > 1.0);
+        assert!((NetworkCondition::Good.chunk_multiplier() - 1.0).abs() < 0.01);
+        assert!(NetworkCondition::Poor.chunk_multiplier() < 1.0);
+    }
+
+    #[test]
+    fn test_adaptive_chunk_optimizer() {
+        let optimizer = AdaptiveChunkOptimizer::new(ChunkContentType::Json);
+
+        // Default conditions
+        let size = optimizer.optimal_size();
+        assert!(size >= optimizer.min_chunk);
+        assert!(size <= optimizer.max_chunk);
+    }
+
+    #[test]
+    fn test_adaptive_optimizer_rtt_adaptation() {
+        let optimizer = AdaptiveChunkOptimizer::new(ChunkContentType::Binary);
+
+        // Record poor network conditions
+        for _ in 0..5 {
+            optimizer.record_rtt(300);
+        }
+
+        let poor_size = optimizer.optimal_size();
+
+        // Record excellent conditions
+        for _ in 0..10 {
+            optimizer.record_rtt(5);
+        }
+
+        let good_size = optimizer.optimal_size();
+
+        // Good conditions should allow larger chunks
+        assert!(good_size >= poor_size);
+    }
+
+    #[test]
+    fn test_chunked_encoding_optimizer() {
+        let optimizer = ChunkedEncodingOptimizer::new();
+
+        // Small data - single chunk
+        let plan = optimizer.optimal_for_data(500);
+        assert_eq!(plan.num_chunks, 1);
+        assert_eq!(plan.chunk_size, 500);
+
+        // Data larger than max_chunk - multiple chunks
+        let large_data = optimizer.max_chunk * 3;
+        let plan = optimizer.optimal_for_data(large_data);
+        assert!(plan.num_chunks > 1);
+        assert!(plan.efficiency > 0.99);
+    }
+
+    #[test]
+    fn test_chunked_encoding_efficiency() {
+        // Small chunks have lower efficiency
+        let small_eff = ChunkedEncodingOptimizer::chunk_efficiency(100);
+        let large_eff = ChunkedEncodingOptimizer::chunk_efficiency(16384);
+
+        assert!(large_eff > small_eff);
+        assert!(large_eff > 0.99); // Large chunks very efficient
+    }
+
+    #[test]
+    fn test_chunked_encoding_create_chunks() {
+        let optimizer = ChunkedEncodingOptimizer::new().target_chunk(100);
+
+        let data = vec![0u8; 350];
+        let chunks = optimizer.create_chunks(&data);
+
+        // Should create multiple chunks
+        assert!(chunks.len() >= 3);
+
+        // Total size should match
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        assert_eq!(total, 350);
+    }
+
+    #[test]
+    fn test_chunk_stats() {
+        let stats = chunk_stats();
+        let _ = stats.chunks_created();
+        let _ = stats.bytes_chunked();
+        let _ = stats.average_chunk_size();
+        let _ = stats.average_rtt();
+    }
 }

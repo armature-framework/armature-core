@@ -65,9 +65,13 @@ fn tls_pair() -> (crate::TlsConfig, Client) {
             .expect("tls config");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).expect("root");
-    let client = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("aws-lc-rs supports the default protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     (
         tls,
         Client::Tls(tokio_rustls::TlsConnector::from(Arc::new(client))),
