@@ -10,6 +10,8 @@ Changes at or before `0.6.0` are recorded in the workspace
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-29
+
 ### Changed
 
 - Requires `parking_lot` 0.13 (was `0.12`), which wants Rust 1.95 or newer.
