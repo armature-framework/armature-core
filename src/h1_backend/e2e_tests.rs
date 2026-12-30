@@ -2194,3 +2194,195 @@ async fn transport_rejections_without_cors_get_the_envelope_only() {
     );
     assert!(response.contains("\"status\":413"), "{response:?}");
 }
+
+// ----------------------------------------------------------------------------
+// Streamed request bodies (`Application::with_streamed_bodies`)
+// ----------------------------------------------------------------------------
+
+/// Adds up the body chunk by chunk, reporting the first error instead.
+async fn count_streamed(req: HttpRequest) -> Result<HttpResponse, Error> {
+    let buffered = req.body.len();
+    let Some(mut stream) = req.take_body_stream() else {
+        return Ok(HttpResponse::ok().with_body(format!("buffered={buffered}").into_bytes()));
+    };
+    let mut total = 0usize;
+    while let Some(chunk) = stream.chunk().await? {
+        total += chunk.len();
+    }
+    Ok(HttpResponse::ok().with_body(format!("streamed={total}").into_bytes()))
+}
+
+/// Answers without ever touching the body.
+async fn refuse_unread(_req: HttpRequest) -> Result<HttpResponse, Error> {
+    Err(Error::Unauthorized("no".to_string()))
+}
+
+/// `/upload` and `/refuse` stream up to `streamed` bytes; every other path is
+/// buffered up to `buffered`.
+fn streaming_state(buffered: usize, streamed: usize) -> ServeState {
+    let mut router = Router::new();
+    router.add_route(Route::new(HttpMethod::POST, "/upload", count_streamed));
+    router.add_route(Route::new(HttpMethod::POST, "/refuse", refuse_unread));
+    router.add_route(Route::new(HttpMethod::POST, "/plain", count_streamed));
+    ServeState::for_test(Arc::new(OptimizedRouter::from_router(&router)), buffered)
+        .with_streamed_bodies_for_test(streamed, |_, path| path == "/upload" || path == "/refuse")
+}
+
+fn post(path: &str, body: &[u8]) -> Vec<u8> {
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    request
+}
+
+#[tokio::test]
+async fn a_streamed_body_may_exceed_the_buffered_cap() {
+    let response = with_server(streaming_state(16, 1 << 20), |addr| async move {
+        roundtrip(addr, &post("/upload", &vec![b'x'; 300_000])).await
+    })
+    .await;
+    assert!(response.ends_with("streamed=300000"), "{response:?}");
+}
+
+#[tokio::test]
+async fn a_route_that_is_not_streamed_keeps_the_buffered_cap() {
+    let state = streaming_state(16, 1 << 20);
+    let (over, under) = with_server(state, |addr| async move {
+        let head =
+            b"POST /plain HTTP/1.1\r\nHost: a\r\nContent-Length: 17\r\nConnection: close\r\n\r\n";
+        (
+            roundtrip(addr, head).await,
+            roundtrip(addr, &post("/plain", b"0123456789")).await,
+        )
+    })
+    .await;
+    assert!(over.starts_with("HTTP/1.1 413"), "{over:?}");
+    assert!(under.ends_with("buffered=10"), "{under:?}");
+}
+
+#[tokio::test]
+async fn an_undeclared_streamed_body_over_its_cap_reaches_the_handler_as_413() {
+    let response = with_server(streaming_state(16, 8), |addr| async move {
+        roundtrip(
+            addr,
+            b"POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\
+              Connection: close\r\n\r\n6\r\nabcdef\r\n6\r\nabcdef\r\n0\r\n\r\n",
+        )
+        .await
+    })
+    .await;
+    assert!(response.starts_with("HTTP/1.1 413"), "{response:?}");
+}
+
+/// The usual shape, a streamed cap above the buffered one: the transport's
+/// own cap is then the streamed cap, so it is `armature-h1` that notices the
+/// overrun, and it has to read the same to the handler.
+#[tokio::test]
+async fn an_overrun_noticed_by_the_transport_is_a_413_too() {
+    let response = with_server(streaming_state(4, 8), |addr| async move {
+        roundtrip(
+            addr,
+            b"POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\
+              Connection: close\r\n\r\n6\r\nabcdef\r\n6\r\nabcdef\r\n0\r\n\r\n",
+        )
+        .await
+    })
+    .await;
+    assert!(response.starts_with("HTTP/1.1 413"), "{response:?}");
+}
+
+#[tokio::test]
+async fn a_declared_streamed_body_over_its_cap_is_refused_before_the_handler() {
+    let response = with_server(streaming_state(16, 32), |addr| async move {
+        roundtrip(
+            addr,
+            b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 33\r\nConnection: close\r\n\r\n",
+        )
+        .await
+    })
+    .await;
+    assert!(response.starts_with("HTTP/1.1 413"), "{response:?}");
+}
+
+/// The point of streaming for an upload route: a refused caller is answered
+/// from the head alone. The client here never sends a body byte, so a server
+/// that waited for one would time the test out.
+#[tokio::test]
+async fn a_handler_can_refuse_a_streamed_request_before_any_body_arrives() {
+    let response = with_server(streaming_state(16, 1 << 20), |addr| async move {
+        roundtrip(
+            addr,
+            b"POST /refuse HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\
+              Expect: 100-continue\r\n\r\n",
+        )
+        .await
+    })
+    .await;
+    assert!(response.starts_with("HTTP/1.1 401"), "{response:?}");
+}
+
+/// A connection that dies mid-body must not look like a complete upload.
+#[tokio::test]
+async fn a_truncated_streamed_body_is_an_error_not_an_end() {
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let seen_tx = Arc::new(std::sync::Mutex::new(Some(seen_tx)));
+    let mut router = Router::new();
+    router.add_route(Route::new(
+        HttpMethod::POST,
+        "/upload",
+        move |req: HttpRequest| {
+            let seen_tx = Arc::clone(&seen_tx);
+            async move {
+                let mut stream = req.take_body_stream().expect("streamed");
+                let ended_cleanly = loop {
+                    match stream.chunk().await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break true,
+                        Err(_) => break false,
+                    }
+                };
+                if let Some(tx) = seen_tx.lock().expect("lock").take() {
+                    let _ = tx.send(ended_cleanly);
+                }
+                Ok::<_, Error>(HttpResponse::ok())
+            }
+        },
+    ));
+    let state = ServeState::for_test(Arc::new(OptimizedRouter::from_router(&router)), 16)
+        .with_streamed_bodies_for_test(1 << 20, |_, _| true);
+    let ended_cleanly = with_server(state, |addr| async move {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\npartial")
+            .await
+            .expect("write");
+        stream.shutdown().await.expect("half-close");
+        tokio::time::timeout(Duration::from_secs(5), seen_rx)
+            .await
+            .expect("the handler finished")
+            .expect("reported")
+    })
+    .await;
+    assert!(!ended_cleanly, "a truncated body was reported as complete");
+}
+
+/// A stalled client is cut off by the body-read policy while streaming too.
+#[tokio::test]
+async fn a_stalled_streamed_body_times_out() {
+    let state = streaming_state(16, 1 << 20).with_body_read_for_test(crate::BodyReadPolicy {
+        idle_timeout: Duration::from_millis(100),
+        min_bytes_per_sec: 0,
+    });
+    let response = with_server(state, |addr| async move {
+        roundtrip(
+            addr,
+            b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\npartial",
+        )
+        .await
+    })
+    .await;
+    assert!(response.starts_with("HTTP/1.1 408"), "{response:?}");
+}
