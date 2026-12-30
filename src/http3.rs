@@ -135,7 +135,10 @@ pub struct Http3Config {
     pub qpack_blocked_streams: u16,
 
     /// Maximum request body size (bytes)
-    /// Requests with larger bodies are rejected with 413 Payload Too Large
+    /// Requests with larger bodies are rejected with 413 Payload Too Large.
+    /// Requests picked by
+    /// [`Application::with_streamed_bodies`](crate::Application::with_streamed_bodies)
+    /// have the cap given there instead.
     /// Default: 10MB
     pub max_request_body_size: usize,
 
