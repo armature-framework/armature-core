@@ -10,6 +10,8 @@ Changes at or before `0.6.0` are recorded in the workspace
 
 ## [Unreleased]
 
+## [0.14.4] - 2026-12-30
+
 ### Added
 
 - `Application::with_chunked_responses_over` sends response bodies over a chosen size in pieces on the default HTTP/1.1 backend, instead of copying each into the connection's write buffer whole. Opt-in, because such responses are chunked and carry no `Content-Length`.
