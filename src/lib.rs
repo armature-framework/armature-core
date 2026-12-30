@@ -131,6 +131,7 @@ pub mod batch;
 pub mod body;
 pub mod body_limits;
 pub mod body_parser;
+mod body_stream;
 pub mod buffer_pool;
 pub mod cache_local;
 pub mod conditional;
@@ -229,6 +230,7 @@ pub use query::QueryView;
 // downstream crates need to name the type without taking their own `bytes`
 // dependency, and a version skew between theirs and ours would not compile.
 pub use body_limits::*;
+pub use body_stream::BodyStream;
 pub use bytes::Bytes;
 pub use connection::{
     Connection, ConnectionConfig, ConnectionEvent, ConnectionPool, ConnectionRecycler,

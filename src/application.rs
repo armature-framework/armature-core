@@ -1,5 +1,6 @@
 // Application bootstrapper and HTTP server
 
+use crate::body_stream::StreamedBodies;
 use crate::epoll_tuning::EpollConfig;
 use crate::exception_filter::{ExceptionFilter, ExceptionFilterChain};
 use crate::guard::Guard;
@@ -65,8 +66,14 @@ pub struct Application {
     middleware: MiddlewareChain,
     /// Maximum request body size in bytes; larger bodies are rejected with 413
     max_body_size: usize,
+    /// Requests whose body is streamed to the handler instead of buffered (see
+    /// [`Application::with_streamed_bodies`]).
+    streamed: Option<StreamedBodies>,
     /// How long a client may take to deliver a request body.
     body_read: BodyReadPolicy,
+    /// Response bodies longer than this are sent in pieces (see
+    /// [`Application::with_chunked_responses_over`]).
+    chunk_over: Option<usize>,
     /// Hosts the HTTP→HTTPS redirect server may redirect to (see
     /// [`Application::with_https_redirect_hosts`]).
     redirect_hosts: Vec<String>,
@@ -151,7 +158,7 @@ impl BodyReadPolicy {
 
     /// How long the next chunk may take to arrive, given how long the read has
     /// run and how much it has received; `None` once the budget is spent.
-    fn next_wait(&self, elapsed: Duration, received: usize) -> Option<Duration> {
+    pub(crate) fn next_wait(&self, elapsed: Duration, received: usize) -> Option<Duration> {
         let Some(budget) = self.rate_budget(received) else {
             return Some(self.idle_timeout);
         };
@@ -341,6 +348,12 @@ fn body_timeout_response() -> HttpResponse {
     Error::RequestTimeout("request body was not received in time".to_string()).to_client_response()
 }
 
+/// The larger of the buffered and the streamed body cap.
+#[cfg(feature = "h1-backend")]
+fn largest_body(buffered: usize, streamed: Option<&StreamedBodies>) -> usize {
+    streamed.map_or(buffered, |streamed| buffered.max(streamed.cap))
+}
+
 /// Shared state captured by every connection's request handler.
 ///
 /// Routing dispatches through the O(1) [`OptimizedRouter`] (static-HashMap fast
@@ -361,7 +374,12 @@ pub(crate) struct ServeState {
     /// skips building a chain per request.
     middleware: Option<MiddlewareChain>,
     max_body_size: usize,
+    /// Requests streamed rather than buffered, with a cap of their own.
+    streamed: Option<StreamedBodies>,
     body_read: BodyReadPolicy,
+    /// Response bodies longer than this are sent in pieces.
+    #[cfg_attr(not(feature = "h1-backend"), allow(dead_code))]
+    chunk_over: Option<usize>,
     /// Global exception filter chain (see [`Application::use_global_filter`]).
     /// `None` preserves the original behavior: errors go straight to
     /// [`Error::to_client_response`] via [`error_response`].
@@ -403,7 +421,9 @@ impl ServeState {
             guards: Vec::new().into(),
             middleware: None,
             max_body_size,
+            streamed: None,
             body_read: BodyReadPolicy::default(),
+            chunk_over: None,
             filter_chain: None,
             peer: None,
             body_budget: None,
@@ -439,6 +459,32 @@ impl ServeState {
     pub(crate) fn with_body_read_for_test(mut self, policy: BodyReadPolicy) -> Self {
         self.body_read = policy;
         self
+    }
+
+    /// Serve with streamed bodies, for tests.
+    #[cfg(all(test, any(feature = "h1-backend", feature = "http3")))]
+    pub(crate) fn with_streamed_bodies_for_test(
+        mut self,
+        cap: usize,
+        select: impl Fn(&crate::Method, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.streamed = Some(StreamedBodies::new(cap, select));
+        self
+    }
+
+    /// Serve with large responses chunked, for tests.
+    #[cfg(all(test, feature = "h1-backend"))]
+    pub(crate) fn with_chunked_responses_for_test(mut self, over: usize) -> Self {
+        self.chunk_over = Some(over);
+        self
+    }
+
+    /// The cap on this request's body when it is one to stream, `None` when it
+    /// is to be buffered under [`max_body_size`](Self::max_body_size).
+    fn stream_cap(&self, req: &HttpRequest) -> Option<usize> {
+        self.streamed
+            .as_ref()?
+            .cap_for(&req.method, req.path_only())
     }
 
     /// The body-read policy, whose minimum rate the multiplexed transports
@@ -481,10 +527,11 @@ impl ServeState {
         self.peer
     }
 
-    /// The body cap this state enforces.
+    /// The largest body any request to this state may carry: what a transport
+    /// that caps bodies without knowing the route has to allow.
     #[cfg(all(test, feature = "h1-backend"))]
     pub(crate) fn max_body_size(&self) -> usize {
-        self.max_body_size
+        largest_body(self.max_body_size, self.streamed.as_ref())
     }
 
     /// The same state, serving one connection whose peer is known.
@@ -640,7 +687,9 @@ impl Application {
             guards: Vec::new(),
             middleware: MiddlewareChain::new(),
             max_body_size: DEFAULT_MAX_BODY_SIZE,
+            streamed: None,
             body_read: BodyReadPolicy::default(),
+            chunk_over: None,
             redirect_hosts: Vec::new(),
             epoll_config: None,
             filter_chain: None,
@@ -858,7 +907,8 @@ impl Application {
     ///
     /// # Guards run after the body is read
     ///
-    /// Every guard — global or module — runs once the request body has been
+    /// Except on requests picked by
+    /// [`with_streamed_bodies`](Self::with_streamed_bodies), every guard — global or module — runs once the request body has been
     /// read and buffered (under the body cap and the slow-body policy), because
     /// global middleware runs first and sees the full body, and a guard may
     /// itself depend on it (a body signature check). A guard is therefore not
@@ -949,6 +999,99 @@ impl Application {
         self
     }
 
+    /// Stream the bodies of the requests `select` picks to their handler, up to
+    /// `max_bytes` each, instead of buffering them.
+    ///
+    /// For large uploads. A picked request is dispatched as soon as its head
+    /// has arrived; the handler authenticates it and then reads the body with
+    /// [`HttpRequest::take_body_stream`], a chunk at a time and at its own
+    /// pace, so memory use does not depend on the size of the upload.
+    /// `max_bytes` replaces [`with_max_body_size`](Self::with_max_body_size)
+    /// for these requests and may be larger or smaller; all others keep the
+    /// buffered cap. A declared `Content-Length` over `max_bytes` is answered
+    /// `413` before dispatch, and an undeclared overrun surfaces as an error
+    /// from the stream. The [`BodyReadPolicy`] applies to both kinds.
+    ///
+    /// `select` gets the method and the canonical path, without the query. It
+    /// runs before global middleware, and may run more than once per request.
+    ///
+    /// Middleware and guards see an **empty** [`body`](HttpRequest::body) on a
+    /// streamed request, so anything that needs the bytes — a body signature
+    /// check, a body-size guard — does not protect these routes; the handler
+    /// has to. Where [`PipelineConfig::request_timeout`] is enforced (the
+    /// default `h1-backend`) it covers the transfer too, since the handler runs
+    /// while the body arrives.
+    ///
+    /// Two things to know about answering early. Over HTTP/1.1 the connection
+    /// closes after a response sent before the body was read, and a client
+    /// still sending may see a reset rather than that response; one that sent
+    /// `Expect: 100-continue` always sees it. Over HTTP/2 the requests on a
+    /// connection share its flow-control window, so a handler that sits on a
+    /// body without reading it can hold up the other uploads there, up to
+    /// their own [`BodyReadPolicy`] deadline.
+    ///
+    /// Applies to HTTP/1.1, HTTP/2 and HTTP/3. Over HTTP/3,
+    /// `Http3Config::max_request_body_size` lowers the buffered cap only.
+    ///
+    /// ```
+    /// use armature_core::{Application, Container, Error, HttpRequest, HttpResponse, Router};
+    ///
+    /// async fn upload(req: HttpRequest) -> Result<HttpResponse, Error> {
+    ///     // ... authenticate from the headers first ...
+    ///     let mut body = req
+    ///         .take_body_stream()
+    ///         .ok_or_else(|| Error::Internal("not a streamed route".to_string()))?;
+    ///     let mut received = 0;
+    ///     while let Some(chunk) = body.chunk().await? {
+    ///         received += chunk.len();
+    ///     }
+    ///     Ok(HttpResponse::text(received.to_string()))
+    /// }
+    ///
+    /// let mut router = Router::new();
+    /// router.post("/upload", upload);
+    /// let app = Application::new(Container::new(), router)
+    ///     .with_streamed_bodies(2 << 30, |method, path| *method == "POST" && path == "/upload");
+    /// # let _ = app;
+    /// ```
+    pub fn with_streamed_bodies(
+        mut self,
+        max_bytes: usize,
+        select: impl Fn(&crate::Method, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.streamed = Some(StreamedBodies::new(max_bytes, select));
+        self
+    }
+
+    /// Send response bodies longer than `bytes` in pieces over HTTP/1.1,
+    /// instead of copying each into the connection's write buffer whole.
+    ///
+    /// For servers that answer with very large bodies, such as one backed by a
+    /// memory-mapped file: the copy costs as much memory again as the response.
+    /// Off by default because it changes what the client sees. A response sent
+    /// this way uses `Transfer-Encoding: chunked` and carries **no
+    /// `Content-Length`**, so a client cannot show how much is left.
+    ///
+    /// It also changes how a slow client is bounded. A whole body has to be
+    /// written within one [`PipelineConfig::write_timeout`]; here that deadline
+    /// applies to each piece, and the response as a whole is held to the
+    /// minimum rate of the [`BodyReadPolicy`], as on HTTP/2.
+    ///
+    /// Applies to the default `h1-backend`. The hyper transports never make the
+    /// copy, and ignore this.
+    ///
+    /// ```
+    /// use armature_core::{Application, Container, Router};
+    ///
+    /// let app = Application::new(Container::new(), Router::new())
+    ///     .with_chunked_responses_over(8 * 1024 * 1024);
+    /// # let _ = app;
+    /// ```
+    pub fn with_chunked_responses_over(mut self, bytes: usize) -> Self {
+        self.chunk_over = Some(bytes);
+        self
+    }
+
     /// Apply low-level socket tuning to server sockets.
     ///
     /// When set, [`crate::epoll_tuning::configure_socket`] is applied to
@@ -1021,7 +1164,9 @@ impl Application {
             guards: self.guards.clone().into(),
             middleware: (!self.middleware.is_empty()).then(|| self.middleware.clone()),
             max_body_size: self.max_body_size,
+            streamed: self.streamed.clone(),
             body_read: self.body_read,
+            chunk_over: self.chunk_over,
             filter_chain: self.filter_chain.clone().map(Arc::new),
             // Set per connection by the accept loops; this is the template.
             peer: None,
@@ -1238,7 +1383,9 @@ impl Application {
             guards: Vec::new(),
             middleware: MiddlewareChain::new(),
             max_body_size: DEFAULT_MAX_BODY_SIZE,
+            streamed: None,
             body_read: BodyReadPolicy::default(),
+            chunk_over: None,
             redirect_hosts: Vec::new(),
             epoll_config: None,
             filter_chain: None,
@@ -1765,8 +1912,12 @@ impl Application {
         on_bound: impl FnOnce(SocketAddr, armature_h1::ServerHandle),
     ) -> Result<(), Error> {
         let state = self.serve_state();
-        let cfg =
-            crate::h1_backend::h1_config(addr, &self.pipeline_config, self.max_body_size, None);
+        let cfg = crate::h1_backend::h1_config(
+            addr,
+            &self.pipeline_config,
+            largest_body(self.max_body_size, self.streamed.as_ref()),
+            None,
+        );
         crate::h1_backend::serve::serve_bound_until(cfg, state, None, signal, on_bound).await
     }
 
@@ -2013,9 +2164,13 @@ impl Application {
         } else {
             without_h2_alpn(tls_config.server_config)
         };
-        let cfg =
-            crate::h1_backend::h1_config(addr, &self.pipeline_config, self.max_body_size, None)
-                .with_tls(tls);
+        let cfg = crate::h1_backend::h1_config(
+            addr,
+            &self.pipeline_config,
+            largest_body(self.max_body_size, self.streamed.as_ref()),
+            None,
+        )
+        .with_tls(tls);
         let h2 = with_h2.then(|| {
             Http2Builder::with_stats(self.http2_config.clone(), Arc::clone(&self.http2_stats))
                 .connection_server(&self.pipeline_config, self.max_body_size)
@@ -2265,7 +2420,7 @@ impl Application {
         let cfg = crate::h1_backend::h1_config(
             https_addr,
             &self.pipeline_config,
-            self.max_body_size,
+            largest_body(self.max_body_size, self.streamed.as_ref()),
             None,
         )
         .with_tls(without_h2_alpn(config.tls.server_config));
@@ -3553,33 +3708,50 @@ pub(crate) async fn handle_request(
         }
     };
 
+    let mut body = req.into_body();
+    let poll_body = |cx: &mut Context<'_>| {
+        use hyper::body::Body as _;
+        loop {
+            return match std::pin::Pin::new(&mut body).poll_frame(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => Poll::Ready(Some(Ok(data))),
+                    // Trailers carry no body bytes.
+                    Err(_) => continue,
+                },
+            };
+        }
+    };
+
+    if let Some(cap) = state.stream_cap(&armature_req) {
+        let target = armature_req.path.clone();
+        let response = dispatch_streamed(
+            armature_req,
+            poll_body,
+            cap,
+            &state,
+            start,
+            resolution,
+            |_| false,
+        )
+        .await;
+        let path = path_of(&target);
+        return Ok(to_hyper_response(
+            response,
+            state.cors_for(path),
+            &method,
+            path,
+        ));
+    }
+
     // Read the body under the size cap, the slow-body policy and — on a
     // multiplexed connection — the connection's shared body budget. The lease
     // is held to the end of this function, because the bytes it accounts for
     // live in the request until the handler is done with them.
     let mut lease = BodyLease::on(state.body_budget.as_ref());
-    let mut body = req.into_body();
-    let read = read_body_leased(
-        |cx| {
-            use hyper::body::Body as _;
-            loop {
-                return match std::pin::Pin::new(&mut body).poll_frame(cx) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(None) => Poll::Ready(None),
-                    Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-                    Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                        Ok(data) => Poll::Ready(Some(Ok(data))),
-                        // Trailers carry no body bytes.
-                        Err(_) => continue,
-                    },
-                };
-            }
-        },
-        state.max_body_size,
-        state.body_read,
-        &mut lease,
-    )
-    .await;
+    let read = read_body_leased(poll_body, state.max_body_size, state.body_read, &mut lease).await;
     let body_bytes = match read {
         Ok(bytes) => bytes,
         Err(BodyReadError::Source(hyper_err)) => return Err(hyper_err),
@@ -3679,7 +3851,7 @@ pub(crate) async fn dispatch_via_h1(
     req: armature_h1::Request,
     state: ServeState,
 ) -> armature_h1::Response {
-    use crate::h1_backend::bridge::{request_from_head, to_h1_response};
+    use crate::h1_backend::bridge::{in_pieces, request_from_head, to_h1_response};
     use std::time::Instant;
 
     let start = Instant::now();
@@ -3704,6 +3876,29 @@ pub(crate) async fn dispatch_via_h1(
             return to_h1_response(response, cors, &method, armature_req.path_only());
         }
     };
+
+    if let Some(cap) = state.stream_cap(&armature_req) {
+        let target = armature_req.path.clone();
+        let response = dispatch_streamed(
+            armature_req,
+            |cx| body.poll_chunk(cx),
+            cap,
+            &state,
+            start,
+            resolution,
+            // The transport enforces the larger of the two body caps itself,
+            // so with a streamed cap above the buffered one it is what
+            // notices an overrun.
+            |err| err.status() == 413,
+        )
+        .await;
+        let path = path_of(&target);
+        return in_pieces(
+            to_h1_response(response, state.cors_for(path), &method, path),
+            state.chunk_over,
+            state.body_read,
+        );
+    }
 
     // The cap is enforced while reading rather than after, so an undeclared or
     // chunked body over the limit is refused mid-stream instead of being
@@ -3764,11 +3959,15 @@ pub(crate) async fn dispatch_via_h1(
         .split_once('?')
         .map_or(target_handle.as_str(), |(p, _)| p);
 
-    to_h1_response(
-        dispatch_request(armature_req, &state, start, resolution).await,
-        state.cors_for(path),
-        &method,
-        path,
+    in_pieces(
+        to_h1_response(
+            dispatch_request(armature_req, &state, start, resolution).await,
+            state.cors_for(path),
+            &method,
+            path,
+        ),
+        state.chunk_over,
+        state.body_read,
     )
 }
 
@@ -3877,6 +4076,22 @@ pub(crate) async fn dispatch_via_h3<E: std::fmt::Display>(
         }
     };
 
+    if let Some(cap) = state.stream_cap(&armature_req) {
+        let target = armature_req.path.clone();
+        let response = dispatch_streamed(
+            armature_req,
+            poll_body,
+            cap,
+            state,
+            start,
+            resolution,
+            |_| false,
+        )
+        .await;
+        let path = path_of(&target);
+        return to_hyper_response(response, state.cors_for(path), &method, path);
+    }
+
     // Held to the end of the request; see `handle_request`.
     let mut lease = BodyLease::on(state.body_budget.as_ref());
     match read_body_leased(poll_body, state.max_body_size, state.body_read, &mut lease).await {
@@ -3927,6 +4142,55 @@ pub(crate) async fn dispatch_via_h3<E: std::fmt::Display>(
         &method,
         path,
     )
+}
+
+/// The path of a request target, without its query.
+fn path_of(target: &str) -> &str {
+    target.split_once('?').map_or(target, |(path, _)| path)
+}
+
+/// Dispatch a request whose body its handler reads as a
+/// [`BodyStream`](crate::BodyStream), feeding it from `poll_body` meanwhile.
+///
+/// No [`BodyLease`]: a streamed request holds a chunk or two at a time, not its
+/// body, so there is nothing for the connection's budget to bound.
+async fn dispatch_streamed<E: std::fmt::Display>(
+    mut armature_req: HttpRequest,
+    poll_body: impl FnMut(&mut Context<'_>) -> Poll<Option<Result<Bytes, E>>>,
+    cap: usize,
+    state: &ServeState,
+    start: std::time::Instant,
+    resolution: Resolution,
+    too_large: impl Fn(&E) -> bool,
+) -> HttpResponse {
+    // A length that does not parse is still a declaration, one that no body
+    // within `cap` meets.
+    let declared = armature_req
+        .headers
+        .get("content-length")
+        .map(|raw| declared_content_length(Some(raw)).unwrap_or(usize::MAX));
+    // Whatever the client did, the handler learns only that the body is not
+    // whole; the transport's own words are for the log.
+    let target = armature_req.path.clone();
+    let describe = move |err: &E| {
+        debug!(path = path_of(&target), error = %err, "Failed to read a streamed request body");
+        if too_large(err) {
+            crate::body_stream::too_large(cap)
+        } else {
+            crate::body_stream::incomplete()
+        }
+    };
+    let feeder = crate::body_stream::attach(&mut armature_req);
+    feeder
+        .drive(
+            dispatch_request(armature_req, state, start, resolution),
+            poll_body,
+            cap,
+            state.body_read,
+            declared,
+            describe,
+        )
+        .await
 }
 
 /// What a serve path does with a request whose head has arrived and whose body
@@ -4009,8 +4273,9 @@ pub(crate) async fn admit(req: &mut HttpRequest, state: &ServeState) -> Admissio
 
     // 3. Declared body over the cap.
     let declared_len = declared_content_length(req.headers.get("content-length"));
+    let cap = state.stream_cap(req).unwrap_or(state.max_body_size);
     if let Some(rejection) =
-        declared_length_rejection(declared_len, &req.method, req.path_only(), state)
+        declared_length_rejection(declared_len, &req.method, req.path_only(), cap)
     {
         return Admission::Respond(rejection, true);
     }
@@ -4136,16 +4401,16 @@ fn declared_length_rejection(
     declared_len: Option<usize>,
     method: &crate::Method,
     path: &str,
-    state: &ServeState,
+    cap: usize,
 ) -> Option<HttpResponse> {
     let declared_len = declared_len?;
-    if body_within_limit(declared_len, state.max_body_size) {
+    if body_within_limit(declared_len, cap) {
         return None;
     }
     debug!(
         method = %method,
         path = %path,
-        limit = state.max_body_size,
+        limit = cap,
         declared_len,
         "Request Content-Length exceeds configured limit"
     );
@@ -6012,6 +6277,78 @@ mod tests {
             .body(Empty::<Bytes>::new())
             .unwrap();
         let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), 400);
+    }
+
+    async fn count_streamed(req: HttpRequest) -> Result<HttpResponse, Error> {
+        let mut stream = req.take_body_stream().expect("streamed");
+        let mut total = 0;
+        while let Some(chunk) = stream.chunk().await? {
+            total += chunk.len();
+        }
+        Ok(HttpResponse::ok().with_body(total.to_string().into_bytes()))
+    }
+
+    /// The hyper serve path streams as well, past both the buffered cap and
+    /// the connection's body budget.
+    #[tokio::test]
+    async fn h2c_streams_a_body_past_the_buffered_cap() {
+        use http_body_util::BodyExt;
+
+        let mut router = Router::new();
+        router.post("/upload", count_streamed);
+        let app = Application::new(Container::new(), router)
+            .with_max_body_size(16)
+            .with_streamed_bodies(1 << 20, |_, path| path == "/upload");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(app.serve_h2c(listener, None));
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            TokioIo::new(stream),
+        )
+        .await
+        .expect("h2 handshake");
+        tokio::spawn(conn);
+
+        let request = Request::post("http://a.example/upload")
+            .body(Full::new(Bytes::from(vec![b'x'; 300_000])))
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"300000");
+    }
+
+    #[cfg(feature = "http3")]
+    #[tokio::test]
+    async fn http3_streams_a_body_past_the_buffered_cap() {
+        use http_body_util::BodyExt;
+
+        let mut router = Router::new();
+        router.post("/upload", count_streamed);
+        let state = ServeState::for_test(Arc::new(OptimizedRouter::from_router(&router)), 4)
+            .with_streamed_bodies_for_test(8, |_, path| path == "/upload");
+
+        let response = h3_dispatch(&state, "/upload", vec![b"abc", b"def"]).await;
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"6");
+
+        let response = h3_dispatch(&state, "/upload", vec![b"abcdef", b"ghi"]).await;
+        assert_eq!(response.status(), 413);
+
+        // A length no body can have is a mismatch, not an absent header.
+        let mut request = HttpRequest::new("POST", "/upload");
+        request
+            .headers
+            .insert("content-length", "99999999999999999999");
+        let mut chunks = vec![Bytes::from_static(b"abc")].into_iter();
+        let poll =
+            move |_: &mut Context<'_>| Poll::Ready(chunks.next().map(Ok::<_, std::io::Error>));
+        let response = dispatch_via_h3(request, poll, &state).await;
         assert_eq!(response.status(), 400);
     }
 

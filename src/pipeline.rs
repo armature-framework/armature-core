@@ -231,7 +231,10 @@ pub struct PipelineConfig {
     /// `armature-h1` arms this deadline once per response write and does not
     /// reset it on progress, and this crate hands it whole (`Full`) bodies, so
     /// a response there is written in full within `write_timeout` or the
-    /// connection closes.
+    /// connection closes. Responses sent in pieces
+    /// ([`Application::with_chunked_responses_over`](crate::Application::with_chunked_responses_over))
+    /// are the exception: the deadline is per piece, and the minimum rate
+    /// applies.
     pub write_timeout: Option<Duration>,
 
     /// Maximum requests per connection before forcing close.

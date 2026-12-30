@@ -97,8 +97,10 @@ pub struct Http2Config {
     /// twice the application's body cap
     /// ([`Application::with_max_body_size`](crate::Application::with_max_body_size)).
     ///
-    /// Every request body is buffered whole before its handler runs, so
-    /// without this an HTTP/2 connection could hold `max_concurrent_streams`
+    /// Every request body is buffered whole before its handler runs (except
+    /// those picked by
+    /// [`Application::with_streamed_bodies`](crate::Application::with_streamed_bodies),
+    /// which do not count here), so without this an HTTP/2 connection could hold `max_concurrent_streams`
     /// bodies of up to the body cap each — a gigabyte per connection at the
     /// defaults — where an HTTP/1.1 connection holds one. A stream whose body
     /// would push the connection past the budget is answered `503` and the
