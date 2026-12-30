@@ -2386,3 +2386,70 @@ async fn a_stalled_streamed_body_times_out() {
     .await;
     assert!(response.starts_with("HTTP/1.1 408"), "{response:?}");
 }
+
+// ----------------------------------------------------------------------------
+// Large responses sent in pieces (`Application::with_chunked_responses_over`)
+// ----------------------------------------------------------------------------
+
+/// Undo chunked framing.
+fn dechunk(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let eol = raw
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("size line");
+        let size = std::str::from_utf8(&raw[..eol]).expect("ascii size");
+        let size = usize::from_str_radix(size, 16).expect("hex size");
+        raw = &raw[eol + 2..];
+        if size == 0 {
+            return out;
+        }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[size + 2..];
+    }
+}
+
+#[tokio::test]
+async fn only_responses_over_the_threshold_are_sent_chunked_and_arrive_whole() {
+    const OVER: usize = 100_000;
+    fn payload(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+    let mut router = Router::new();
+    router.add_route(Route::new(HttpMethod::GET, "/at", |_: HttpRequest| async {
+        Ok::<_, Error>(HttpResponse::ok().with_body(payload(OVER)))
+    }));
+    router.add_route(Route::new(
+        HttpMethod::GET,
+        "/over",
+        |_: HttpRequest| async { Ok::<_, Error>(HttpResponse::ok().with_body(payload(5 * OVER))) },
+    ));
+    let state = ServeState::for_test(Arc::new(OptimizedRouter::from_router(&router)), 16)
+        .with_chunked_responses_for_test(OVER);
+    with_server(state, |addr| async move {
+        for (path, len, chunked) in [("/at", OVER, false), ("/over", 5 * OVER, true)] {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let request = format!("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.expect("write");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.expect("read");
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("head");
+            let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+            assert_eq!(
+                head.contains("transfer-encoding: chunked"),
+                chunked,
+                "{head}"
+            );
+            assert_eq!(head.contains("content-length:"), !chunked, "{head}");
+            let body = &raw[split + 4..];
+            let body = if chunked {
+                dechunk(body)
+            } else {
+                body.to_vec()
+            };
+            assert!(body == payload(len), "{path} arrived changed");
+        }
+    })
+    .await;
+}
