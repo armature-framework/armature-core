@@ -10,6 +10,8 @@ Changes at or before `0.6.0` are recorded in the workspace
 
 ## [Unreleased]
 
+## [0.14.4] - 2026-12-30
+
 ### Added
 
 - `Application::with_streamed_bodies` dispatches chosen requests from their head alone and lets the handler read the body as it arrives, through the new `HttpRequest::take_body_stream` and `BodyStream`. Memory use no longer depends on the size of the upload, an unauthenticated caller is refused before its body is received, and these requests have a size cap of their own. Applies to HTTP/1.1 (both backends), HTTP/2 and HTTP/3. Every other request is buffered as before.
