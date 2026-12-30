@@ -71,6 +71,9 @@ pub struct Application {
     streamed: Option<StreamedBodies>,
     /// How long a client may take to deliver a request body.
     body_read: BodyReadPolicy,
+    /// Response bodies longer than this are sent in pieces (see
+    /// [`Application::with_chunked_responses_over`]).
+    chunk_over: Option<usize>,
     /// Hosts the HTTP→HTTPS redirect server may redirect to (see
     /// [`Application::with_https_redirect_hosts`]).
     redirect_hosts: Vec<String>,
@@ -374,6 +377,9 @@ pub(crate) struct ServeState {
     /// Requests streamed rather than buffered, with a cap of their own.
     streamed: Option<StreamedBodies>,
     body_read: BodyReadPolicy,
+    /// Response bodies longer than this are sent in pieces.
+    #[cfg_attr(not(feature = "h1-backend"), allow(dead_code))]
+    chunk_over: Option<usize>,
     /// Global exception filter chain (see [`Application::use_global_filter`]).
     /// `None` preserves the original behavior: errors go straight to
     /// [`Error::to_client_response`] via [`error_response`].
@@ -417,6 +423,7 @@ impl ServeState {
             max_body_size,
             streamed: None,
             body_read: BodyReadPolicy::default(),
+            chunk_over: None,
             filter_chain: None,
             peer: None,
             body_budget: None,
@@ -462,6 +469,13 @@ impl ServeState {
         select: impl Fn(&crate::Method, &str) -> bool + Send + Sync + 'static,
     ) -> Self {
         self.streamed = Some(StreamedBodies::new(cap, select));
+        self
+    }
+
+    /// Serve with large responses chunked, for tests.
+    #[cfg(all(test, feature = "h1-backend"))]
+    pub(crate) fn with_chunked_responses_for_test(mut self, over: usize) -> Self {
+        self.chunk_over = Some(over);
         self
     }
 
@@ -675,6 +689,7 @@ impl Application {
             max_body_size: DEFAULT_MAX_BODY_SIZE,
             streamed: None,
             body_read: BodyReadPolicy::default(),
+            chunk_over: None,
             redirect_hosts: Vec::new(),
             epoll_config: None,
             filter_chain: None,
@@ -1048,6 +1063,35 @@ impl Application {
         self
     }
 
+    /// Send response bodies longer than `bytes` in pieces over HTTP/1.1,
+    /// instead of copying each into the connection's write buffer whole.
+    ///
+    /// For servers that answer with very large bodies, such as one backed by a
+    /// memory-mapped file: the copy costs as much memory again as the response.
+    /// Off by default because it changes what the client sees. A response sent
+    /// this way uses `Transfer-Encoding: chunked` and carries **no
+    /// `Content-Length`**, so a client cannot show how much is left.
+    ///
+    /// It also changes how a slow client is bounded. A whole body has to be
+    /// written within one [`PipelineConfig::write_timeout`]; here that deadline
+    /// applies to each piece, and the response as a whole is held to the
+    /// minimum rate of the [`BodyReadPolicy`], as on HTTP/2.
+    ///
+    /// Applies to the default `h1-backend`. The hyper transports never make the
+    /// copy, and ignore this.
+    ///
+    /// ```
+    /// use armature_core::{Application, Container, Router};
+    ///
+    /// let app = Application::new(Container::new(), Router::new())
+    ///     .with_chunked_responses_over(8 * 1024 * 1024);
+    /// # let _ = app;
+    /// ```
+    pub fn with_chunked_responses_over(mut self, bytes: usize) -> Self {
+        self.chunk_over = Some(bytes);
+        self
+    }
+
     /// Apply low-level socket tuning to server sockets.
     ///
     /// When set, [`crate::epoll_tuning::configure_socket`] is applied to
@@ -1122,6 +1166,7 @@ impl Application {
             max_body_size: self.max_body_size,
             streamed: self.streamed.clone(),
             body_read: self.body_read,
+            chunk_over: self.chunk_over,
             filter_chain: self.filter_chain.clone().map(Arc::new),
             // Set per connection by the accept loops; this is the template.
             peer: None,
@@ -1340,6 +1385,7 @@ impl Application {
             max_body_size: DEFAULT_MAX_BODY_SIZE,
             streamed: None,
             body_read: BodyReadPolicy::default(),
+            chunk_over: None,
             redirect_hosts: Vec::new(),
             epoll_config: None,
             filter_chain: None,
@@ -3805,7 +3851,7 @@ pub(crate) async fn dispatch_via_h1(
     req: armature_h1::Request,
     state: ServeState,
 ) -> armature_h1::Response {
-    use crate::h1_backend::bridge::{request_from_head, to_h1_response};
+    use crate::h1_backend::bridge::{in_pieces, request_from_head, to_h1_response};
     use std::time::Instant;
 
     let start = Instant::now();
@@ -3847,7 +3893,11 @@ pub(crate) async fn dispatch_via_h1(
         )
         .await;
         let path = path_of(&target);
-        return to_h1_response(response, state.cors_for(path), &method, path);
+        return in_pieces(
+            to_h1_response(response, state.cors_for(path), &method, path),
+            state.chunk_over,
+            state.body_read,
+        );
     }
 
     // The cap is enforced while reading rather than after, so an undeclared or
@@ -3909,11 +3959,15 @@ pub(crate) async fn dispatch_via_h1(
         .split_once('?')
         .map_or(target_handle.as_str(), |(p, _)| p);
 
-    to_h1_response(
-        dispatch_request(armature_req, &state, start, resolution).await,
-        state.cors_for(path),
-        &method,
-        path,
+    in_pieces(
+        to_h1_response(
+            dispatch_request(armature_req, &state, start, resolution).await,
+            state.cors_for(path),
+            &method,
+            path,
+        ),
+        state.chunk_over,
+        state.body_read,
     )
 }
 

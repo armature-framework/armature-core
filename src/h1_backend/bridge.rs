@@ -188,6 +188,66 @@ pub(crate) fn to_h1_response(
     }
 }
 
+/// How much of a response sent in pieces is copied and written at a time.
+const PIECE: usize = 64 * 1024;
+
+/// Turn a body longer than `over` into one the transport writes a [`PIECE`] at
+/// a time (see
+/// [`Application::with_chunked_responses_over`](crate::Application::with_chunked_responses_over)).
+pub(crate) fn in_pieces(
+    mut response: H1Response,
+    over: Option<usize>,
+    policy: crate::BodyReadPolicy,
+) -> H1Response {
+    if let ResponseBody::Full(body) = &response.body
+        && over.is_some_and(|over| body.len() > over)
+    {
+        response.body = ResponseBody::Stream(Box::pin(Pieces {
+            left: body.clone(),
+            sent: 0,
+            started: tokio::time::Instant::now(),
+            policy,
+        }));
+    }
+    response
+}
+
+struct Pieces {
+    left: Bytes,
+    sent: usize,
+    started: tokio::time::Instant,
+    policy: crate::BodyReadPolicy,
+}
+
+impl armature_h1::service::futures_stream::Stream for Pieces {
+    /// Polled again only once the previous piece is on the wire, so `sent` is
+    /// what the client has taken. The write deadline starts over with every
+    /// piece; without the rate check a client accepting one just inside each
+    /// deadline could hold the response for days.
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Bytes, armature_h1::BodyError>>> {
+        if self.left.is_empty() {
+            return std::task::Poll::Ready(None);
+        }
+        if self
+            .policy
+            .rate_budget(self.sent)
+            .is_some_and(|budget| self.started.elapsed() > budget)
+        {
+            crate::logging::debug!(sent = self.sent, "Client too slow to take a response");
+            return std::task::Poll::Ready(Some(Err(armature_h1::BodyError::Io(
+                std::io::ErrorKind::TimedOut.into(),
+            ))));
+        }
+        let len = self.left.len().min(PIECE);
+        let piece = self.left.split_to(len);
+        self.sent += len;
+        std::task::Poll::Ready(Some(Ok(piece)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +271,43 @@ mod tests {
         let req = request_from_head(head(b"GET /a/b?x=1&y=2 HTTP/1.1\r\nHost: a\r\n\r\n"), None);
         assert_eq!(req.path.as_str(), "/a/b?x=1&y=2");
         assert_eq!(req.query().get("x"), Some("1"));
+    }
+
+    /// A client that takes a response too slowly is cut off partway, and one
+    /// that keeps up is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_in_pieces_is_held_to_the_minimum_rate() {
+        use std::time::Duration;
+
+        for (pause, finishes) in [
+            (Duration::from_millis(500), true),
+            (Duration::from_secs(5), false),
+        ] {
+            let policy = crate::BodyReadPolicy {
+                idle_timeout: Duration::from_secs(1),
+                min_bytes_per_sec: PIECE as u64,
+            };
+            let body = Bytes::from(vec![7u8; 4 * PIECE]);
+            let mut response = in_pieces(
+                H1Response::new(200).with_body(ResponseBody::Full(body)),
+                Some(PIECE),
+                policy,
+            );
+            let ResponseBody::Stream(stream) = &mut response.body else {
+                panic!("a body over the threshold must be streamed");
+            };
+            let mut sent = 0;
+            let ended = loop {
+                match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                    Some(Ok(piece)) => sent += piece.len(),
+                    Some(Err(_)) => break false,
+                    None => break true,
+                }
+                tokio::time::advance(pause).await;
+            };
+            assert_eq!(ended, finishes, "after {sent} bytes at {pause:?} each");
+            assert_eq!(sent == 4 * PIECE, finishes);
+        }
     }
 
     #[test]
